@@ -3,179 +3,147 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.sha256 = sha256;
-exports.copyAndSwap = copyAndSwap;
+exports.sha256 = void 0;
 exports.useSmallerVersion = useSmallerVersion;
 exports.restoreOriginal = restoreOriginal;
 const fs_1 = __importDefault(require("fs"));
-const path_1 = __importDefault(require("path"));
-const crypto_1 = __importDefault(require("crypto"));
 const sharp_1 = __importDefault(require("sharp"));
 const paths_1 = require("./paths");
-const format_1 = require("./format");
 const logger_1 = require("./logger");
+const hash_1 = require("./hash");
+Object.defineProperty(exports, "sha256", { enumerable: true, get: function () { return hash_1.sha256; } });
+const decode_1 = require("./decode");
+const swap_1 = require("./swap");
+const shrink_1 = require("./shrink");
 sharp_1.default.cache(false); // do not keep files locked on Windows
-// ---------- small helpers ----------
-// SHA-256 "fingerprint" of a file. Two files with the same fingerprint are identical.
-function sha256(file) {
-    return new Promise((resolve, reject) => {
-        const hash = crypto_1.default.createHash("sha256");
-        const stream = fs_1.default.createReadStream(file);
-        stream.on("error", reject);
-        stream.on("data", (chunk) => hash.update(chunk));
-        stream.on("end", () => resolve(hash.digest("hex")));
-    });
-}
-// Open an image and report its type and size in pixels (as it is displayed).
-// Throws if the file cannot be opened as an image.
-async function describe(file) {
-    const m = await (0, sharp_1.default)(file).metadata();
-    if (!m.format || !m.width || !m.height) {
-        throw new Error("the file could not be opened as an image");
-    }
-    const sideways = (m.orientation ?? 1) >= 5; // camera rotation flag
-    return {
-        format: m.format,
-        width: sideways ? m.height : m.width,
-        height: sideways ? m.width : m.height,
-    };
-}
-function sameLook(a, b) {
-    return a.format === b.format && a.width === b.width && a.height === b.height;
-}
-// A temporary file name in the same folder as "file".
-function tempNameFor(file, label) {
-    return path_1.default.join(path_1.default.dirname(file), `${path_1.default.basename(file)}.${label}-${Date.now()}.tmp`);
-}
-// Copy "from" next to "target" under a temporary name, check it is identical,
-// then swap it in under the target's name. If the swap fails, the target is
-// left exactly as it was and the temporary file is removed.
-async function copyAndSwap(from, target, expectedHash, label) {
-    const temp = tempNameFor(target, label);
-    try {
-        fs_1.default.copyFileSync(from, temp, fs_1.default.constants.COPYFILE_EXCL);
-        if ((await sha256(temp)) !== expectedHash) {
-            throw new Error("the temporary copy did not match (SHA-256 check failed)");
-        }
-        try {
-            fs_1.default.renameSync(temp, target); // replaces the target in one step
-        }
-        catch {
-            throw new Error("could not swap the file. Is the image open in another program?");
-        }
-    }
-    finally {
-        if (fs_1.default.existsSync(temp))
-            fs_1.default.rmSync(temp); // clean up OUR temporary file
-    }
-}
 // ---------- USE SMALLER VERSION ----------
 async function useSmallerVersion(config, img) {
+    (0, swap_1.assertNoAttention)(config); // an interrupted earlier job must be resolved first
     const original = (0, paths_1.safeJoin)(config.imagesFolder, img.relativePath);
     const smaller = (0, paths_1.safeJoin)(config.workFolder, img.relativePath);
     const vaultFile = (0, paths_1.safeJoin)(config.vaultFolder, img.relativePath);
     // Checks before we touch anything.
-    if (!img.smaller) {
+    const s = img.smaller;
+    if (!s)
         throw new Error("There is no smaller copy yet. Click Make smaller copies first.");
-    }
-    if (img.outcome?.action === "replaced") {
+    if (img.outcome?.action === "replaced")
         throw new Error("This image was already replaced.");
+    const kind = (0, shrink_1.kindOf)(img.relativePath);
+    if (!(0, shrink_1.isSelected)(config, kind))
+        throw new Error((0, shrink_1.notSelectedMessage)(kind));
+    const lossless = s.lossless === true; // PNG copies are proven pixel-identical; JPEG copies are lossy
+    if (!s.originalSha256 || !s.candidateSha256) {
+        throw new Error("This copy was made by an older version and cannot be checked by fingerprint. Click Make smaller copies again.");
     }
-    if (!fs_1.default.existsSync(original) || fs_1.default.statSync(original).size !== img.sizeBytes) {
-        throw new Error("The original file changed or disappeared since the scan. Click Scan again.");
-    }
-    if (!fs_1.default.existsSync(smaller) || fs_1.default.statSync(smaller).size !== img.smaller.sizeBytes) {
-        throw new Error("The smaller copy is missing or changed. Click Make smaller copies again.");
-    }
-    const expected = await describe(original);
-    if (!sameLook(expected, await describe(smaller))) {
-        throw new Error("The smaller copy has a different type or pixel size. Not safe to use.");
-    }
-    const originalHash = await sha256(original);
-    const smallerHash = await sha256(smaller);
-    // a) Copy the original into the vault and check the copy is identical.
-    fs_1.default.mkdirSync(path_1.default.dirname(vaultFile), { recursive: true });
-    if (fs_1.default.existsSync(vaultFile)) {
-        if ((await sha256(vaultFile)) !== originalHash) {
-            throw new Error(`The vault already holds a different file at ${vaultFile}. It was NOT overwritten. ` +
-                `Move or rename that vault file and try again.`);
-        }
-        (0, logger_1.log)("  vault already has an identical copy, reusing it");
-    }
-    else {
-        fs_1.default.copyFileSync(original, vaultFile, fs_1.default.constants.COPYFILE_EXCL);
-        if ((await sha256(vaultFile)) !== originalHash) {
-            fs_1.default.rmSync(vaultFile); // remove the bad copy (it is OUR file in the vault)
-            throw new Error("The vault copy did not match the original (SHA-256). Nothing was changed.");
-        }
-    }
-    (0, logger_1.log)("  a) original is safe in the vault and checked");
-    // b) + c) Put the smaller file next to the original under a temporary name,
-    //         then swap it in. The name, folder and type stay the same.
-    await copyAndSwap(smaller, original, smallerHash, "sso-new");
-    (0, logger_1.log)("  b,c) smaller file swapped in under the same name");
-    // d) Check the new file opens and is exactly the smaller copy we vetted.
+    if (!fs_1.default.existsSync(original))
+        throw new Error("The original file disappeared since the scan. Click Scan again.");
+    if (!fs_1.default.existsSync(smaller))
+        throw new Error("The smaller copy is missing. Click Make smaller copies again.");
+    if (fs_1.default.statSync(original).size !== img.sizeBytes)
+        throw new Error("The original file changed since the scan. Click Scan again.");
+    if (fs_1.default.statSync(smaller).size !== s.sizeBytes)
+        throw new Error("The smaller copy changed. Click Make smaller copies again.");
+    // Fingerprints: the files must be exactly the ones that were checked when the copy was made.
+    const originalHash = await (0, hash_1.sha256)(original);
+    if (originalHash !== s.originalSha256)
+        throw new Error("The original changed since the smaller copy was made. Click Make smaller copies again.");
+    const smallerHash = await (0, hash_1.sha256)(smaller);
+    if (smallerHash !== s.candidateSha256)
+        throw new Error("The smaller copy changed since it was checked. Click Make smaller copies again.");
+    // Full decode of BOTH files (a truncated or damaged file fails here), then compare.
+    let dOriginal, dSmaller;
     try {
-        if ((await sha256(original)) !== smallerHash)
-            throw new Error("the new file is not identical to the smaller copy");
-        if (!sameLook(expected, await describe(original)))
-            throw new Error("the new file has a different type or size");
-        (0, logger_1.log)("  d) new file checked: it opens and matches");
+        dOriginal = await (0, decode_1.decodeFull)(original);
     }
     catch (err) {
-        const reason = err instanceof Error ? err.message : String(err);
-        (0, logger_1.log)(`  d) CHECK FAILED (${reason}), putting the original back`);
-        try {
-            await copyAndSwap(vaultFile, original, originalHash, "sso-back");
-        }
-        catch {
-            throw new Error(`The new file failed its check (${reason}) AND putting the original back failed. ` +
-                `Your original is safe in the vault: ${vaultFile}. Copy it back by hand.`);
-        }
-        throw new Error(`The new file failed its check (${reason}). The original was put back from the vault.`);
+        throw new Error(`The original could not be fully read (${err instanceof Error ? err.message : err}). Nothing was changed.`);
     }
-    const afterBytes = fs_1.default.statSync(original).size;
-    return {
-        action: "replaced",
-        at: new Date().toISOString(),
+    try {
+        dSmaller = await (0, decode_1.decodeFull)(smaller);
+    }
+    catch (err) {
+        throw new Error(`The smaller copy could not be fully read (${err instanceof Error ? err.message : err}). Not safe to use.`);
+    }
+    const problem = lossless ? (0, decode_1.sameContent)(dOriginal, dSmaller) : (0, decode_1.sameGeometry)(dOriginal, dSmaller);
+    if (problem)
+        throw new Error(`The smaller copy is not safe to use: ${problem}.`);
+    // Disk space and recovery storage, before anything is touched.
+    (0, swap_1.checkRecoveryCapacity)(config, "replace", s.sizeBytes, img.sizeBytes);
+    // a) Original into the vault, checked.
+    await (0, swap_1.ensureVaultCopy)(original, vaultFile, originalHash);
+    (0, logger_1.log)("  a) original is safe in the vault and checked");
+    // b-d) Crash-safe swap with a recovery note, then a full re-read of the new file.
+    const outcome = await (0, swap_1.performSwap)({
+        op: "replace",
+        kind: "image",
+        config,
+        relativePath: img.relativePath,
+        live: original,
+        source: smaller,
+        vaultFile,
+        beforeSha: originalHash,
+        afterSha: smallerHash,
         beforeBytes: img.sizeBytes,
-        afterBytes,
-        originalSha256: originalHash,
-        message: `Replaced with the smaller version. Saved ${(0, format_1.formatBytes)(img.sizeBytes - afterBytes)}. Original is in the vault.`,
-    };
+        afterBytes: s.sizeBytes,
+        verifyAfter: async () => {
+            if ((await (0, hash_1.sha256)(original)) !== smallerHash)
+                throw new Error("the new file is not identical to the smaller copy");
+            const now = await (0, decode_1.decodeFull)(original);
+            const bad = lossless ? (0, decode_1.sameContent)(dOriginal, now) : (0, decode_1.sameGeometry)(dOriginal, now);
+            if (bad)
+                throw new Error(bad);
+        },
+    });
+    (0, logger_1.log)("  b-d) smaller file swapped in and checked");
+    return outcome;
 }
 // ---------- RESTORE ORIGINAL ----------
 async function restoreOriginal(config, img) {
+    (0, swap_1.assertNoAttention)(config); // an interrupted earlier job must be resolved first
     const o = img.outcome;
     if (!o || o.action !== "replaced" || !o.originalSha256) {
         throw new Error("This image was not replaced by this app, so there is nothing to restore.");
     }
     const live = (0, paths_1.safeJoin)(config.imagesFolder, img.relativePath);
     const vaultFile = (0, paths_1.safeJoin)(config.vaultFolder, img.relativePath);
-    if (!fs_1.default.existsSync(vaultFile)) {
+    if (!fs_1.default.existsSync(vaultFile))
         throw new Error(`The vault copy is missing: ${vaultFile}`);
-    }
-    // Check the vault copy is still exactly the original we saved.
-    if ((await sha256(vaultFile)) !== o.originalSha256) {
+    // The vault copy must still be exactly the original we saved.
+    if ((await (0, hash_1.sha256)(vaultFile)) !== o.originalSha256) {
         throw new Error(`The vault copy does not match what was saved (SHA-256). Not restoring. File: ${vaultFile}`);
     }
-    // Do not overwrite a file that someone changed after we replaced it.
-    if (fs_1.default.existsSync(live) && fs_1.default.statSync(live).size !== o.afterBytes) {
-        throw new Error(`The file was changed after it was replaced, so it was NOT overwritten. ` +
+    if (!fs_1.default.existsSync(live))
+        throw new Error(`The live file is missing. The original is safe in the vault: ${vaultFile}`);
+    // Do not overwrite a file that someone changed after we replaced it: compare FINGERPRINTS, not sizes.
+    const liveHash = await (0, hash_1.sha256)(live);
+    let expectedLive = o.replacedSha256;
+    if (!expectedLive) {
+        // older record without a fingerprint: only trust the smaller copy we still hold, if it matches exactly
+        const work = (0, paths_1.safeJoin)(config.workFolder, img.relativePath);
+        if (fs_1.default.existsSync(work))
+            expectedLive = await (0, hash_1.sha256)(work);
+    }
+    if (!expectedLive || liveHash !== expectedLive) {
+        throw new Error(`The file is not the one this app put there (it was changed after the replacement, or it cannot be verified), so it was NOT overwritten. ` +
             `The original is safe in the vault: ${vaultFile}`);
     }
-    await copyAndSwap(vaultFile, live, o.originalSha256, "sso-back");
-    // Check the restored file.
-    if ((await sha256(live)) !== o.originalSha256) {
-        throw new Error(`The restored file did not match the original. The original is safe in the vault: ${vaultFile}`);
-    }
-    await describe(live); // must open as an image
-    const afterBytes = fs_1.default.statSync(live).size;
-    return {
-        action: "restored",
-        at: new Date().toISOString(),
+    (0, swap_1.checkRecoveryCapacity)(config, "restore", o.beforeBytes, 0);
+    const result = await (0, swap_1.performSwap)({
+        op: "restore",
+        kind: "image",
+        config,
+        relativePath: img.relativePath,
+        live,
+        source: vaultFile,
+        vaultFile,
+        beforeSha: expectedLive,
+        afterSha: o.originalSha256,
         beforeBytes: o.afterBytes,
-        afterBytes,
-        message: "Original restored from the vault and checked.",
-    };
+        afterBytes: o.beforeBytes,
+        verifyAfter: async () => {
+            if ((await (0, hash_1.sha256)(live)) !== o.originalSha256)
+                throw new Error("the restored file did not match the original");
+        },
+    });
+    return { ...result, beforeBytes: o.afterBytes, afterBytes: fs_1.default.statSync(live).size };
 }

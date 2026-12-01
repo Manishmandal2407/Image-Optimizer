@@ -1,13 +1,12 @@
 import { Component, computed, effect, inject, signal } from '@angular/core';
 import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { firstValueFrom } from 'rxjs';
-import { DupKind, DupPage, DupRemovedPage, DupSensitivity, EMPTY_DUP_PAGE, EMPTY_DUP_REMOVED, EMPTY_PAGE, EMPTY_SUMMARY, ImageRecord, ListPage, PdfDoc, PdfPrepareResult, PdfReport, Summary, fileName, folderName, formatSize, originalSize, pageSlice, pdfBiggestSavingFirst, statusPill, summarizeDocs, thumbUrl } from './models';
+import { EMPTY_PAGE, EMPTY_SAFETY, EMPTY_SUMMARY, ImageRecord, ListPage, PdfDoc, SafetyState, PdfPrepareResult, PdfReport, Summary, fileName, folderName, formatSize, originalSize, pageSlice, pdfBiggestSavingFirst, statusPill, summarizeDocs, thumbUrl } from './models';
 import { Review } from './review';
 import { Results } from './results';
 import { Documents } from './documents';
 import { PdfReview } from './pdf-review';
 import { Pager } from './pager';
-import { Duplicates } from './duplicates';
 
 // How many rows the Images list shows on one page.
 const LIST_PAGE_SIZE = 50;
@@ -15,8 +14,6 @@ const REVIEW_PAGE_SIZE = 10; // each review card loads two full pictures
 const RESULTS_PAGE_SIZE = 50;
 const DOC_LIST_PAGE_SIZE = 50;
 const DOC_REVIEW_PAGE_SIZE = 3; // each PDF card loads two PDF viewers
-const DUP_PAGE_SIZE = 10; // groups per page
-const DUP_REMOVED_PAGE_SIZE = 20;
 
 // The shape of the data the server sends us.
 interface Folders { imagesFolder: string; vaultFolder: string; workFolder: string }
@@ -25,13 +22,13 @@ interface ScanResponse { count: number; totalBytes: number; pdfCount: number; pd
 interface ActionResponse { message: string; totals: Summary }
 interface Progress { active: boolean; label: string; done: number; total: number; stopping: boolean }
 interface PrepareResponse {
-  stopped: boolean; made: number; alreadyDone: number; tooSmall: number; failed: number;
+  stopped: boolean; made: number; alreadyDone: number; tooSmall: number; noCopy: number; notSelected: number; failed: number;
   pdfMade: number; pdfAlreadyDone: number; pdfTooSmall: number; pdfNoCopy: number; pdfFailed: number;
   totals: Summary; documents: PdfDoc[];
 }
 
 @Component({
-  imports: [Review, PdfReview, Results, Pager, Documents, Duplicates],
+  imports: [Review, PdfReview, Results, Pager, Documents],
   selector: 'app-root',
   styleUrl: './app.css',
   templateUrl: './app.html',
@@ -48,14 +45,9 @@ export class App {
   resultsData = signal<ListPage>(EMPTY_PAGE);
   rangeCount = signal(0); // how many images "Replace by saving" would replace now
   folders = signal<Folders | null>(null);
-  view = signal<'list' | 'review' | 'documents' | 'duplicates' | 'results'>('list'); // which tab is showing
-  dupData = signal<DupPage>(EMPTY_DUP_PAGE); // one page of duplicate groups, plus the totals
-  dupRemoved = signal<DupRemovedPage>(EMPTY_DUP_REMOVED); // files moved to the vault
-  dupKind = signal<DupKind>('all');
-  dupPageSize = DUP_PAGE_SIZE;
-  dupRemovedPageSize = DUP_REMOVED_PAGE_SIZE;
-  private dupPageWanted = 1;
-  private dupRemovedPageWanted = 1;
+  view = signal<'list' | 'review' | 'documents' | 'results'>('list'); // which tab is showing
+  typeFilter = signal<'all' | 'png' | 'jpeg'>('all'); // which kind of image the lists show
+  safety = signal<SafetyState>(EMPTY_SAFETY); // exclusive-access confirmation, mode, interrupted jobs
   pdfReport = signal<PdfReport | null>(null); // the answer of the PDF check
   pdfResults = signal<Record<string, PdfPrepareResult>>({}); // smaller PDF copies made so far, by file
   pdfDocs = signal<Record<string, PdfDoc>>({}); // what the server remembers about each PDF, by file
@@ -113,7 +105,7 @@ export class App {
   private range = { from: 15, to: 20 };
 
   // Switch tab and fetch what that tab shows.
-  show(view: 'list' | 'review' | 'documents' | 'duplicates' | 'results') {
+  show(view: 'list' | 'review' | 'documents' | 'results') {
     this.view.set(view);
     if (view === 'review' && this.summary().readyCount === 0 && this.docSummary().readyCount > 0) {
       this.reviewKind.set('pdfs');
@@ -151,75 +143,6 @@ export class App {
     void this.reload();
   }
 
-  // ---- Duplicates ----
-
-  // The groups on this page (the totals also feed the tab badge and the left side).
-  private async loadDuplicates() {
-    try {
-      const d = await firstValueFrom(this.http.get<DupPage>(`/api/duplicates?kind=${this.dupKind()}&page=${this.dupPageWanted}&size=${DUP_PAGE_SIZE}`));
-      this.dupPageWanted = d.page;
-      this.dupData.set(d);
-      if (this.view() === 'duplicates') {
-        const r = await firstValueFrom(this.http.get<DupRemovedPage>(`/api/duplicates/removed?page=${this.dupRemovedPageWanted}&size=${DUP_REMOVED_PAGE_SIZE}`));
-        this.dupRemovedPageWanted = r.page;
-        this.dupRemoved.set(r);
-      }
-    } catch {
-      // If the server is down, the next button click will explain it.
-    }
-  }
-  setDupKind(k: DupKind) {
-    this.dupKind.set(k);
-    this.dupPageWanted = 1;
-    void this.loadDuplicates();
-  }
-  goDupPage(n: number) {
-    this.dupPageWanted = n;
-    this.scrollToTop();
-    void this.loadDuplicates();
-  }
-  goDupRemovedPage(n: number) {
-    this.dupRemovedPageWanted = n;
-    void this.loadDuplicates();
-  }
-
-  async findDuplicates(sensitivity: DupSensitivity) {
-    this.start('Looking for duplicates. This reads your files and can take a few minutes.');
-    try {
-      const r = await firstValueFrom(this.http.post<{ message: string }>('/api/duplicates/find', { sensitivity }));
-      this.dupPageWanted = 1;
-      await this.loadDuplicates();
-      this.infoMessage.set(r.message);
-    } catch (err) {
-      this.errorMessage.set(this.explain(err));
-    }
-    this.busy.set(false);
-  }
-
-  async removeDuplicates(r: { groupId: string; keep: string }) {
-    await this.dupAction('/api/duplicates/remove', r, 'Moving the extra files to the vault. Each one is checked first.');
-  }
-  async removeIdenticalDuplicates() {
-    await this.dupAction('/api/duplicates/remove-exact', {}, 'Moving identical copies to the vault, one group at a time.');
-  }
-  async restoreDuplicate(id: string) {
-    await this.dupAction('/api/duplicates/restore', { id }, 'Putting the file back from the vault...');
-  }
-
-  // Send a Duplicates click to the server, then show the new state. Files may have changed even on an error.
-  private async dupAction(url: string, body: object, busyText: string) {
-    this.start(busyText);
-    try {
-      const r = await firstValueFrom(this.http.post<{ message: string }>(url, body));
-      await this.reload();
-      this.infoMessage.set(r.message);
-    } catch (err) {
-      await this.reload();
-      this.errorMessage.set(this.explain(err));
-    }
-    this.busy.set(false);
-  }
-
   setFrom(event: Event) {
     this.fromPct.set(Number((event.target as HTMLInputElement).value));
   }
@@ -246,7 +169,70 @@ export class App {
   }
 
   // Fetch the totals and the page of the tab we are on. Called after every click that changes something.
+  async loadSafety() {
+    try {
+      this.safety.set(await firstValueFrom(this.http.get<SafetyState>('/api/safety')));
+    } catch {
+      // the next click will explain a server problem
+    }
+  }
+  // Show only PNG, only JPEG, or all images in the Images, Review and Results lists.
+  setTypeFilter(t: 'all' | 'png' | 'jpeg') {
+    this.typeFilter.set(t);
+    this.pageWanted = { list: 1, review: 1, results: 1 };
+    this.scrollToTop();
+    void this.reload();
+  }
+  // How many files each chip shows, for the tab you are on.
+  typeCount(t: 'all' | 'png' | 'jpeg'): number {
+    const s = this.summary();
+    const review = this.view() === 'review';
+    if (t === 'png') return review ? s.readyPng : s.pngCount;
+    if (t === 'jpeg') return review ? s.readyJpeg : s.jpegCount;
+    return review ? s.readyCount : s.count;
+  }
+
+  // Tick or untick PNG / JPEG / PDF in "What to shrink". Ticking a lossy kind asks first.
+  async setShrink(kind: 'png' | 'jpeg' | 'pdf', ev: Event) {
+    const box = ev.target as HTMLInputElement;
+    const next = { ...this.safety().shrink, [kind]: box.checked };
+    const goingLossy = box.checked && kind !== 'png';
+    if (goingLossy && !confirm(
+      `Shrink ${kind === 'jpeg' ? 'JPEG' : 'PDF'} files?\n\nThis is lossy: some detail is lost for good, and the similarity score cannot prove an image is still readable. ` +
+      `The original is still saved in the vault and can be restored.\n\nOnly continue if this is allowed for these files.`
+    )) {
+      box.checked = false;
+      return;
+    }
+    try {
+      await firstValueFrom(this.http.post('/api/shrink', { ...next, acceptLoss: goingLossy }));
+    } catch (err) {
+      this.errorMessage.set(this.explain(err));
+    }
+    await this.loadSafety();
+  }
+  async setExclusive(ev: Event) {
+    const confirmed = (ev.target as HTMLInputElement).checked;
+    try {
+      await firstValueFrom(this.http.post('/api/exclusive', { confirmed }));
+    } catch (err) {
+      this.errorMessage.set(this.explain(err));
+    }
+    await this.loadSafety();
+  }
+  async checkRecovery() {
+    this.start('Checking for interrupted jobs.');
+    try {
+      await firstValueFrom(this.http.post('/api/recovery/check', {}));
+    } catch (err) {
+      this.errorMessage.set(this.explain(err));
+    }
+    await this.loadSafety();
+    this.busy.set(false);
+  }
+
   async reload() {
+    void this.loadSafety();
     try {
       const t = await firstValueFrom(this.http.get<{ totals: Summary }>('/api/summary'));
       this.summary.set(t.totals);
@@ -255,14 +241,13 @@ export class App {
       const v = this.view();
       if (v === 'list' || v === 'review' || v === 'results') {
         const size = v === 'list' ? LIST_PAGE_SIZE : v === 'review' ? REVIEW_PAGE_SIZE : RESULTS_PAGE_SIZE;
-        const p = await firstValueFrom(this.http.get<ListPage>(`/api/images?view=${v}&page=${this.pageWanted[v]}&size=${size}`));
+        const p = await firstValueFrom(this.http.get<ListPage>(`/api/images?view=${v}&page=${this.pageWanted[v]}&size=${size}&type=${this.typeFilter()}`));
         this.pageWanted[v] = p.page; // the server never goes past the last page
         if (v === 'list') this.listData.set(p);
         else if (v === 'review') this.reviewData.set(p);
         else this.resultsData.set(p);
       }
       if (v === 'review') await this.loadRangeCount();
-      await this.loadDuplicates();
     } catch {
       // If the server is down, the next button click will explain it.
     }
@@ -338,19 +323,6 @@ export class App {
       if (result.warnings.length > 0) {
         text += ` ${result.warnings.length} warning(s): see data/app.log.`;
       }
-      // The same click also looks for duplicates (read-only), with the matching strictness you used last.
-      if (result.count + result.pdfCount > 0) {
-        this.busyText.set('Looking for duplicates...');
-        try {
-          const d = await firstValueFrom(
-            this.http.post<{ stopped: boolean; message: string }>('/api/duplicates/find', { sensitivity: this.dupData().sensitivity }),
-          );
-          await this.loadDuplicates();
-          text += ` ${d.message}`;
-        } catch (err) {
-          text += ` The duplicate search did not finish: ${this.explain(err)}`;
-        }
-      }
       this.infoMessage.set(text);
     } catch (err) {
       this.errorMessage.set(this.explain(err));
@@ -367,7 +339,8 @@ export class App {
       this.setPdfDocs(r.documents);
       this.infoMessage.set(
         `Smaller copies made: ${r.made} images and ${r.pdfMade} PDFs. Already done before: ${r.alreadyDone + r.pdfAlreadyDone}. ` +
-        `Under 500 KB (skipped): ${r.tooSmall + r.pdfTooSmall}. PDFs with nothing to shrink: ${r.pdfNoCopy}. ` +
+        `Under 500 KB (skipped): ${r.tooSmall + r.pdfTooSmall}. No safe smaller copy possible (left untouched): ${r.noCopy + r.pdfNoCopy}. ` +
+        (r.notSelected > 0 ? `Not ticked in What to shrink (skipped): ${r.notSelected}. ` : ``) +
         `Failed: ${r.failed + r.pdfFailed}. ` +
         (r.stopped ? `Stopped by you. Click Make smaller copies again to carry on. ` : ``) +
         `Open Review to compare them.`

@@ -9,6 +9,8 @@ export interface Outcome {
   afterBytes: number;      // size after this action
   message: string;         // plain-English description
   originalSha256?: string; // fingerprint of the original (set when replaced)
+  replacedSha256?: string; // fingerprint of the smaller file that was swapped in
+  journalId?: string;      // recovery note to clear once this outcome is saved
 }
 
 // One image found by the scan.
@@ -20,7 +22,11 @@ export interface ImageRecord {
     sizeBytes: number;    // size of the smaller copy
     savingPercent: number; // how much smaller, e.g. 42.5
     ssim: number;         // similarity to the original (1 = identical)
+    originalSha256?: string;  // fingerprint of the original when the copy was made
+    candidateSha256?: string; // fingerprint of the smaller copy
+    lossless?: boolean;       // true = every pixel was checked to be identical
   };
+  noCopyReason?: string;  // why no safe smaller copy was made
   error?: string;         // plain-English problem, if something failed
   outcome?: Outcome;      // what you decided / what happened (see above)
 }
@@ -36,6 +42,7 @@ export interface DocRecord {
     picturesShrunk: number;
     picturesFound: number;
     originalSha256: string;   // fingerprint of the original when the copy was made
+    candidateSha256?: string; // fingerprint of the smaller copy
   };
   noCopyReason?: string;  // why no smaller copy was made (e.g. no pictures inside)
   error?: string;         // plain-English problem, if something failed

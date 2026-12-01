@@ -11,6 +11,8 @@ const scanner_1 = require("./scanner");
 const state_1 = require("./state");
 const listing_1 = require("./listing");
 const optimizer_1 = require("./optimizer");
+const swap_1 = require("./swap");
+const shrink_1 = require("./shrink");
 const paths_1 = require("./paths");
 const fs_1 = __importDefault(require("fs"));
 const os_1 = __importDefault(require("os"));
@@ -22,7 +24,6 @@ const pdfReport_1 = require("./pdfReport");
 const pdfOptimizer_1 = require("./pdfOptimizer");
 const pdfReplacer_1 = require("./pdfReplacer");
 const replacer_2 = require("./replacer");
-const duplicates_1 = require("./duplicates");
 const PORT = 4000;
 const MIN_SIZE_BYTES = 500 * 1024; // only images of 500 KB or more get a smaller copy
 // Check the config BEFORE starting the server. If it is unsafe, stop here.
@@ -87,7 +88,9 @@ app.get("/api/images", (req, res) => {
     const view = v === "review" || v === "results" ? v : "list";
     const size = Math.min(100, Math.max(1, Math.floor(Number(req.query.size)) || 50));
     const page = Math.max(1, Math.floor(Number(req.query.page)) || 1);
-    res.json((0, listing_1.pageOf)((0, state_1.loadState)().images, view, page, size));
+    const t = String(req.query.type ?? "all");
+    const type = t === "png" || t === "jpeg" ? t : "all";
+    res.json((0, listing_1.pageOf)((0, state_1.loadState)().images, view, page, size, type));
 });
 // RANGE COUNT: how many images "Replace by saving" would replace for this range. Read-only.
 app.get("/api/range-count", (req, res) => {
@@ -127,9 +130,94 @@ app.post("/api/stop", (_req, res) => {
     }
     res.json({ ok: true });
 });
+// ---------- safety gates ----------
+// Nothing that changes a live file runs unless the person has confirmed that Medcross (and every
+// other program that writes to the folder) is stopped. The confirmation lives only in memory: it is
+// gone after a restart. Replace and restore also stop while an interrupted job needs attention.
+let exclusiveConfirmed = false;
+function writeGate(res) {
+    if (!exclusiveConfirmed) {
+        res.status(409).json({ error: "Not allowed yet: tick \"Medcross and every other program that uses these folders is stopped\" first. Replacing or restoring files while another program writes to them can lose changes." });
+        return false;
+    }
+    try {
+        (0, swap_1.assertNoAttention)(config);
+    }
+    catch (err) {
+        res.status(409).json({ error: err instanceof Error ? err.message : String(err) });
+        return false;
+    }
+    return true;
+}
+// Save an outcome in state.json, then (and only then) remove its recovery note.
+function commitOutcome(state, rec, outcome) {
+    const journalId = outcome.journalId;
+    delete outcome.journalId;
+    rec.outcome = outcome;
+    rec.sizeBytes = outcome.afterBytes;
+    (0, state_1.saveState)(state);
+    (0, swap_1.clearJournal)(config, journalId);
+}
+app.get("/api/safety", (_req, res) => {
+    res.json({
+        exclusive: exclusiveConfirmed,
+        shrink: (0, shrink_1.getShrink)(config),
+        attention: (0, swap_1.attentionList)(config),
+    });
+});
+app.get("/api/shrink", (_req, res) => {
+    res.json((0, shrink_1.getShrink)(config));
+});
+// Choose what Make smaller copies and Replace may touch. Ticking JPEG or PDF (lossy) needs an explicit "I accept".
+app.post("/api/shrink", (req, res) => {
+    const b = req.body ?? {};
+    if (typeof b.png !== "boolean" || typeof b.jpeg !== "boolean" || typeof b.pdf !== "boolean") {
+        res.status(400).json({ error: "Please send png, jpeg and pdf as true or false." });
+        return;
+    }
+    if (working) {
+        res.status(409).json({ error: "A job is running. Change this when it has finished." });
+        return;
+    }
+    const cur = (0, shrink_1.getShrink)(config);
+    const newLossy = (b.jpeg && !cur.jpeg) || (b.pdf && !cur.pdf);
+    if (newLossy && b.acceptLoss !== true) {
+        res.status(400).json({ error: "JPEG and PDF shrinking permanently loses some detail. Please confirm that you accept this.", needsConfirm: true });
+        return;
+    }
+    (0, shrink_1.setShrink)({ png: b.png, jpeg: b.jpeg, pdf: b.pdf });
+    (0, logger_1.log)(`What to shrink changed by you: PNG ${b.png ? "ON" : "off"}, JPEG ${b.jpeg ? "ON (lossy)" : "off"}, PDF ${b.pdf ? "ON (lossy)" : "off"}`);
+    res.json((0, shrink_1.getShrink)(config));
+});
+app.post("/api/exclusive", (req, res) => {
+    exclusiveConfirmed = req.body?.confirmed === true;
+    (0, logger_1.log)(`Exclusive access ${exclusiveConfirmed ? "CONFIRMED" : "withdrawn"} by you`);
+    res.json({ exclusive: exclusiveConfirmed });
+});
+app.post("/api/recovery/check", async (_req, res) => {
+    if (working) {
+        res.status(409).json({ error: "Another job is running. Please wait for it to finish." });
+        return;
+    }
+    working = true;
+    try {
+        const r = await (0, swap_1.reconcileJournals)(config);
+        res.json({ ...r, attention: (0, swap_1.attentionList)(config) });
+    }
+    catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+    finally {
+        working = false;
+    }
+});
 // Make the smaller copy of ONE PDF and write the answer into its record.
 // Used by "Make smaller copies" and by the one-PDF button. The original is only read.
 async function makePdfCopy(rec, original, smaller) {
+    if (!(0, shrink_1.isSelected)(config, "pdf")) {
+        // PDF is not ticked in "What to shrink": do nothing and remember nothing.
+        return { made: false, reason: (0, shrink_1.notSelectedMessage)("pdf"), sizeBytes: 0, savingPercent: 0, ssim: 0, picturesShrunk: 0, picturesFound: 0 };
+    }
     const originalHash = await (0, replacer_2.sha256)(original);
     const r = await (0, pdfOptimizer_1.makeSmallerPdf)(original, smaller);
     rec.sizeBytes = fs_1.default.statSync(original).size;
@@ -142,6 +230,7 @@ async function makePdfCopy(rec, original, smaller) {
             picturesShrunk: r.picturesShrunk,
             picturesFound: r.picturesFound,
             originalSha256: originalHash,
+            candidateSha256: await (0, replacer_2.sha256)(smaller),
         };
         delete rec.noCopyReason;
         if (rec.outcome?.action !== "kept")
@@ -156,13 +245,13 @@ async function makePdfCopy(rec, original, smaller) {
     }
     return r;
 }
-// How many files "Make smaller copies" works on at once. About half the processor cores, from 1 to 3
+// How many files "Make smaller copies" works on at once. One less than the processor cores, from 1 to 4
 // (more would use a lot of memory on big photos). Set SSO_PARALLEL=1 to go back to one at a time.
 const PREPARE_PARALLEL = (() => {
     const wanted = Number(process.env.SSO_PARALLEL);
     if (Number.isInteger(wanted) && wanted >= 1)
         return Math.min(wanted, 6);
-    return Math.max(1, Math.min(3, Math.floor(os_1.default.cpus().length / 2)));
+    return Math.max(1, Math.min(4, os_1.default.cpus().length - 1));
 })();
 // Run "fn" over the items, a few at a time. Returns true if you clicked Stop before every item was started.
 async function runPool(items, parallel, fn) {
@@ -191,23 +280,30 @@ app.post("/api/prepare", async (_req, res) => {
         return;
     }
     working = true;
-    const counts = { made: 0, alreadyDone: 0, tooSmall: 0, failed: 0, pdfMade: 0, pdfAlreadyDone: 0, pdfTooSmall: 0, pdfNoCopy: 0, pdfFailed: 0 };
+    const counts = { made: 0, alreadyDone: 0, tooSmall: 0, noCopy: 0, notSelected: 0, failed: 0, pdfMade: 0, pdfAlreadyDone: 0, pdfTooSmall: 0, pdfNoCopy: 0, pdfFailed: 0 };
     let sinceSave = 0;
+    let lastSave = Date.now();
     let stopped = false;
-    startJob("Making smaller copies", state.images.length + state.documents.length);
+    const pdfTicked = (0, shrink_1.isSelected)(config, "pdf");
+    startJob("Making smaller copies", state.images.filter((i) => (0, shrink_1.isSelected)(config, (0, shrink_1.kindOf)(i.relativePath))).length + (pdfTicked ? state.documents.length : 0));
     try {
         (0, logger_1.log)(`Making smaller copies started (${state.images.length} images and ${state.documents.length} PDFs in list)`);
         // Several files are worked on at the same time (the slow part is compressing and comparing).
         // Each file is still checked exactly as before, and "Stop" lets the files in progress finish.
         const saveSometimes = () => {
-            // Saving the whole list is slow when it is long, so save every 10 files.
-            // (A crash can lose at most 10 notes; the smaller copies themselves stay on disk.)
-            if (++sinceSave >= 10) {
+            // Saving the whole list is slow when it is long, so save every 100 files or every 30 seconds.
+            // (A crash can lose some notes; the smaller copies themselves stay on disk and are found again.)
+            if (++sinceSave >= 100 || Date.now() - lastSave >= 30000) {
                 (0, state_1.saveState)(state);
                 sinceSave = 0;
+                lastSave = Date.now();
             }
         };
         const doImage = async (img) => {
+            if (!(0, shrink_1.isSelected)(config, (0, shrink_1.kindOf)(img.relativePath))) {
+                counts.notSelected++;
+                return;
+            } // not ticked: not counted in progress
             try {
                 if (img.outcome?.action === "replaced") {
                     counts.alreadyDone++;
@@ -217,12 +313,30 @@ app.post("/api/prepare", async (_req, res) => {
                     counts.tooSmall++;
                     return;
                 }
+                const kind = (0, shrink_1.kindOf)(img.relativePath);
+                if (!(0, shrink_1.isSelected)(config, kind)) {
+                    counts.notSelected++;
+                    return;
+                } // not ticked in "What to shrink"
+                // Tried before and no safe smaller copy is possible (e.g. the PNG is already as small as it can lossless be): do not try again.
+                // (If the file changes, a new Scan gives it a fresh record, so it is tried again then.)
+                if (img.noCopyReason && !img.smaller) {
+                    counts.noCopy++;
+                    return;
+                }
                 const originalFile = (0, paths_1.safeJoin)(config.imagesFolder, img.relativePath);
                 const smallerFile = (0, paths_1.safeJoin)(config.workFolder, img.relativePath);
-                // Already done earlier and the copy is still there: skip it.
+                // Already done earlier and the copy is still there and still acceptable: skip it.
+                const mode = kind === "png" ? "lossless" : "lossy"; // PNG is always lossless; JPEG only gets here when ticked
                 if (img.smaller && fs_1.default.existsSync(smallerFile)) {
-                    counts.alreadyDone++;
-                    return;
+                    const usable = img.smaller.candidateSha256 && img.smaller.originalSha256;
+                    if (usable) {
+                        counts.alreadyDone++;
+                        return;
+                    }
+                    // made by an older version (no fingerprints): remove OUR copy and redo it
+                    fs_1.default.rmSync(smallerFile, { force: true });
+                    delete img.smaller;
                 }
                 try {
                     // The file must still be the same one we scanned.
@@ -230,13 +344,17 @@ app.post("/api/prepare", async (_req, res) => {
                         throw new Error("The file changed or disappeared since the scan. Please run Scan again.");
                     }
                     (0, logger_1.log)(`Making smaller copy: ${img.relativePath}`);
-                    const r = await (0, optimizer_1.makeSmallerCopy)(originalFile, smallerFile);
+                    const r = await (0, optimizer_1.makeSmallerCopy)(originalFile, smallerFile, mode);
                     img.smaller = {
                         sizeBytes: r.sizeBytes,
                         savingPercent: Math.round((1 - r.sizeBytes / img.sizeBytes) * 1000) / 10,
                         ssim: r.ssim,
+                        lossless: r.lossless,
+                        originalSha256: r.originalSha256,
+                        candidateSha256: r.candidateSha256,
                     };
                     delete img.error;
+                    delete img.noCopyReason;
                     counts.made++;
                     (0, logger_1.log)(`Done: ${img.relativePath} -> ${r.sizeBytes} bytes, saving ${img.smaller.savingPercent}%, SSIM ${r.ssim}`);
                 }
@@ -246,6 +364,14 @@ app.post("/api/prepare", async (_req, res) => {
                     if (fs_1.default.existsSync(smallerFile))
                         fs_1.default.rmSync(smallerFile);
                     delete img.smaller;
+                    if (err instanceof optimizer_1.NoSafeCopy) {
+                        img.noCopyReason = message;
+                        delete img.error;
+                        counts.noCopy++;
+                        (0, logger_1.log)(`No safe smaller copy: ${img.relativePath}: ${message}`);
+                        saveSometimes();
+                        return;
+                    }
                     img.error = message;
                     counts.failed++;
                     (0, logger_1.log)(`FAILED: ${img.relativePath}: ${message}`);
@@ -258,6 +384,10 @@ app.post("/api/prepare", async (_req, res) => {
         };
         const pdfWork = path_1.default.join(config.workFolder, "pdf");
         const doPdf = async (doc) => {
+            if (!(0, shrink_1.isSelected)(config, "pdf")) {
+                counts.notSelected++;
+                return;
+            } // not ticked: not counted in progress
             try {
                 if (doc.outcome?.action === "replaced") {
                     counts.pdfAlreadyDone++;
@@ -267,6 +397,10 @@ app.post("/api/prepare", async (_req, res) => {
                     counts.pdfTooSmall++;
                     return;
                 }
+                if (!(0, shrink_1.isSelected)(config, "pdf")) {
+                    counts.notSelected++;
+                    return;
+                } // not ticked in "What to shrink"
                 const originalFile = (0, paths_1.safeJoin)(config.imagesFolder, doc.relativePath);
                 const smallerFile = (0, paths_1.safeJoin)(pdfWork, doc.relativePath);
                 // Already done earlier (copy still there), or we already know there is nothing to shrink.
@@ -362,6 +496,10 @@ app.post("/api/pdf-prepare", async (req, res) => {
         res.status(400).json({ error: "That is not a PDF file." });
         return;
     }
+    if (!(0, shrink_1.isSelected)(config, "pdf")) {
+        res.status(400).json({ error: (0, shrink_1.notSelectedMessage)("pdf") });
+        return;
+    }
     if (working) {
         res.status(409).json({ error: "Already working. Please wait for the current run to finish." });
         return;
@@ -410,12 +548,14 @@ app.get("/api/pdf-records", (_req, res) => {
     res.json({ documents: (0, state_1.loadState)().documents });
 });
 // Shared code for the three one-PDF buttons (same safe steps as for images).
-function onePdfAction(name, job) {
+function onePdfAction(name, job, changesFile = true) {
     return async (req, res) => {
         if (working) {
             res.status(409).json({ error: "Another job is running. Please wait for it to finish." });
             return;
         }
+        if (changesFile && !writeGate(res))
+            return;
         const state = (0, state_1.loadState)();
         const doc = state.documents.find((d) => d.relativePath === req.body?.relativePath);
         if (!doc) {
@@ -426,9 +566,7 @@ function onePdfAction(name, job) {
         try {
             (0, logger_1.log)(`${name} started: ${doc.relativePath}`);
             const outcome = await job(doc);
-            doc.outcome = outcome;
-            doc.sizeBytes = outcome.afterBytes;
-            (0, state_1.saveState)(state);
+            commitOutcome(state, doc, outcome);
             (0, logger_1.log)(`${name} finished: ${doc.relativePath}: ${outcome.message}`);
             res.json({ message: `${doc.relativePath}: ${outcome.message}`, documents: state.documents });
         }
@@ -461,13 +599,19 @@ app.post("/api/pdf-keep", onePdfAction("Keep original PDF", async (doc) => {
         afterBytes: doc.sizeBytes,
         message: "You chose to keep the original. Nothing was changed.",
     };
-}));
+}, false));
 // REPLACE ALL SAFE PDFs: PDFs with a smaller copy that saves 5% or more and whose lowest
 // picture SSIM is 0.99 or higher, and that you have not decided about yet.
 // One PDF at a time, each with all the safe steps. Stops at the first problem.
 app.post("/api/pdf-replace-ready", async (_req, res) => {
     if (working) {
         res.status(409).json({ error: "Another job is running. Please wait for it to finish." });
+        return;
+    }
+    if (!writeGate(res))
+        return;
+    if (!(0, shrink_1.isSelected)(config, "pdf")) {
+        res.status(400).json({ error: (0, shrink_1.notSelectedMessage)("pdf") });
         return;
     }
     const state = (0, state_1.loadState)();
@@ -493,11 +637,9 @@ app.post("/api/pdf-replace-ready", async (_req, res) => {
             try {
                 (0, logger_1.log)(`Use smaller PDF started: ${doc.relativePath}`);
                 const outcome = await (0, pdfReplacer_1.useSmallerPdf)(config, doc);
-                doc.outcome = outcome;
-                doc.sizeBytes = outcome.afterBytes;
+                commitOutcome(state, doc, outcome);
                 replaced++;
                 savedBytes += outcome.beforeBytes - outcome.afterBytes;
-                (0, state_1.saveState)(state);
                 (0, logger_1.log)(`Use smaller PDF finished: ${doc.relativePath}: ${outcome.message}`);
             }
             catch (err) {
@@ -527,12 +669,14 @@ function failedOutcome(img, message) {
     return { action: "failed", at: new Date().toISOString(), beforeBytes: img.sizeBytes, afterBytes: img.sizeBytes, message };
 }
 // Shared code for the three one-image buttons.
-function oneImageAction(name, job) {
+function oneImageAction(name, job, changesFile = true) {
     return async (req, res) => {
         if (working) {
             res.status(409).json({ error: "Another job is running. Please wait for it to finish." });
             return;
         }
+        if (changesFile && !writeGate(res))
+            return;
         const state = (0, state_1.loadState)();
         const img = state.images.find((i) => i.relativePath === req.body?.relativePath);
         if (!img) {
@@ -543,9 +687,7 @@ function oneImageAction(name, job) {
         try {
             (0, logger_1.log)(`${name} started: ${img.relativePath}`);
             const outcome = await job(img);
-            img.outcome = outcome;
-            img.sizeBytes = outcome.afterBytes; // the file on disk now has this size
-            (0, state_1.saveState)(state);
+            commitOutcome(state, img, outcome); // saves state.json, then removes the recovery note
             (0, logger_1.log)(`${name} finished: ${img.relativePath}: ${outcome.message}`);
             res.json({ message: `${img.relativePath}: ${outcome.message}`, totals: (0, listing_1.summarize)(state.images) });
         }
@@ -579,7 +721,7 @@ app.post("/api/keep", oneImageAction("Keep original", async (img) => {
         afterBytes: img.sizeBytes,
         message: "You chose to keep the original. Nothing was changed.",
     };
-}));
+}, false));
 // BULK REPLACE (shared by the two bulk buttons): one image at a time, each
 // with all the safe steps. It stops at the first problem, to be safe.
 async function bulkReplace(res, what, // for messages, e.g. "green images"
@@ -589,8 +731,10 @@ pick // which images to replace
         res.status(409).json({ error: "Another job is running. Please wait for it to finish." });
         return;
     }
+    if (!writeGate(res))
+        return;
     const state = (0, state_1.loadState)();
-    const todo = pick(state.images);
+    const todo = pick(state.images).filter((img) => (0, shrink_1.isSelected)(config, (0, shrink_1.kindOf)(img.relativePath))); // only ticked kinds
     if (todo.length === 0) {
         res.status(400).json({ error: `There are no ${what} waiting.`, totals: (0, listing_1.summarize)(state.images) });
         return;
@@ -612,11 +756,9 @@ pick // which images to replace
             try {
                 (0, logger_1.log)(`Use smaller version started: ${img.relativePath}`);
                 const outcome = await (0, replacer_1.useSmallerVersion)(config, img);
-                img.outcome = outcome;
-                img.sizeBytes = outcome.afterBytes;
+                commitOutcome(state, img, outcome);
                 replaced++;
                 savedBytes += outcome.beforeBytes - outcome.afterBytes;
-                (0, state_1.saveState)(state);
                 (0, logger_1.log)(`Use smaller version finished: ${img.relativePath}: ${outcome.message}`);
             }
             catch (err) {
@@ -742,224 +884,13 @@ app.get("/api/pdf-file/:which", (req, res) => {
         res.status(404).send("PDF not found");
     }
 });
-// ---------- DUPLICATES ----------
-// Finding duplicates only READS your files. Removing one moves it to the vault
-// (under "_duplicates") after a checked copy is made, and it can be put back.
-function dupTotals(groups) {
-    const exact = groups.filter((g) => g.kind === "exact");
-    return {
-        groups: groups.length,
-        exactGroups: exact.length,
-        similarGroups: groups.length - exact.length,
-        extraFiles: groups.reduce((n, g) => n + g.files.length - 1, 0),
-        reclaimBytes: groups.reduce((n, g) => n + g.reclaimBytes, 0),
-        exactReclaimBytes: exact.reduce((n, g) => n + g.reclaimBytes, 0),
-    };
-}
-// One page of the groups. kind = all | exact | similar
-app.get("/api/duplicates", (req, res) => {
-    const store = (0, duplicates_1.loadDupStore)();
-    const k = String(req.query.kind ?? "all");
-    const size = Math.min(50, Math.max(1, Math.floor(Number(req.query.size)) || 10));
-    const all = store.result?.groups ?? [];
-    const list = k === "exact" || k === "similar" ? all.filter((g) => g.kind === k) : all;
-    const pages = Math.max(1, Math.ceil(list.length / size));
-    const page = Math.min(pages, Math.max(1, Math.floor(Number(req.query.page)) || 1));
-    res.json({
-        searched: store.result !== null,
-        foundAt: store.result?.foundAt ?? null,
-        sensitivity: store.result?.sensitivity ?? "normal",
-        filesLooked: store.result?.filesLooked ?? 0,
-        totals: dupTotals(all),
-        removedCount: store.removed.filter((r) => !r.restoredAt).length,
-        total: list.length,
-        page,
-        items: list.slice((page - 1) * size, page * size),
+// Before accepting any request, finish or undo anything an earlier run left half-done.
+(0, swap_1.reconcileJournals)(config)
+    .catch((err) => (0, logger_1.log)(`Recovery check FAILED: ${err instanceof Error ? err.message : String(err)}`))
+    .finally(() => {
+    app.listen(PORT, () => {
+        (0, logger_1.log)(`Server started at http://localhost:${PORT}`);
+        (0, logger_1.log)(`Images: ${config.imagesFolder} | Vault: ${config.vaultFolder} | Work: ${config.workFolder}`);
+        (0, logger_1.log)(`What to shrink: ${JSON.stringify((0, shrink_1.getShrink)(config))}`);
     });
-});
-// The files we moved to the vault, newest first.
-app.get("/api/duplicates/removed", (req, res) => {
-    const size = Math.min(100, Math.max(1, Math.floor(Number(req.query.size)) || 20));
-    const list = [...(0, duplicates_1.loadDupStore)().removed].reverse();
-    const pages = Math.max(1, Math.ceil(list.length / size));
-    const page = Math.min(pages, Math.max(1, Math.floor(Number(req.query.page)) || 1));
-    res.json({ total: list.length, page, items: list.slice((page - 1) * size, page * size) });
-});
-app.post("/api/duplicates/find", async (req, res) => {
-    if (working) {
-        res.status(409).json({ error: "Already working. Please wait for the current run to finish." });
-        return;
-    }
-    const s = req.body?.sensitivity;
-    const sensitivity = s === "strict" || s === "loose" ? s : "normal";
-    working = true;
-    startJob("Looking for duplicates", 0);
-    try {
-        const result = await (0, duplicates_1.findDuplicates)(config, sensitivity, {
-            setTotal: (n) => { job.total = n; },
-            tick: () => { job.done++; },
-            stopped: () => job.stop,
-        });
-        if (!result) {
-            res.json({ stopped: true, message: "Stopped. The earlier results were kept." });
-            return;
-        }
-        const store = (0, duplicates_1.loadDupStore)();
-        store.result = result;
-        (0, duplicates_1.saveDupStore)(store);
-        const t = dupTotals(result.groups);
-        res.json({
-            stopped: false,
-            message: t.groups === 0
-                ? `No duplicates found among ${result.filesLooked} files.`
-                : `Found ${t.groups} group(s) of duplicates (${t.exactGroups} identical, ${t.similarGroups} similar). ${(0, format_1.formatBytes)(t.reclaimBytes)} could be freed.`,
-        });
-    }
-    catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        (0, logger_1.log)(`Duplicate search FAILED: ${message}`);
-        res.status(500).json({ error: `Could not search for duplicates: ${message}` });
-    }
-    finally {
-        working = false;
-        endJob();
-    }
-});
-// Keep one file of a group, move the others to the vault.
-app.post("/api/duplicates/remove", async (req, res) => {
-    if (working) {
-        res.status(409).json({ error: "Another job is running. Please wait for it to finish." });
-        return;
-    }
-    working = true;
-    try {
-        const store = (0, duplicates_1.loadDupStore)();
-        const r = await (0, duplicates_1.removeExtras)(config, store, String(req.body?.groupId ?? ""), String(req.body?.keep ?? ""));
-        forgetRemoved(r.removed.map((x) => x.relativePath));
-        res.json({ message: `Moved ${r.removed.length} file(s) to the vault. Freed ${(0, format_1.formatBytes)(r.freedBytes)}.` });
-    }
-    catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        (0, logger_1.log)(`Remove duplicates FAILED: ${message}`);
-        res.status(500).json({ error: message });
-    }
-    finally {
-        working = false;
-        endJob();
-    }
-});
-// Identical groups only: keep our suggested file in every one. Stops at the first problem.
-app.post("/api/duplicates/remove-exact", async (_req, res) => {
-    if (working) {
-        res.status(409).json({ error: "Another job is running. Please wait for it to finish." });
-        return;
-    }
-    const store = (0, duplicates_1.loadDupStore)();
-    const todo = (store.result?.groups ?? []).filter((g) => g.kind === "exact");
-    if (todo.length === 0) {
-        res.status(400).json({ error: "There are no identical duplicates waiting." });
-        return;
-    }
-    working = true;
-    startJob("Removing identical duplicates", todo.length);
-    let files = 0;
-    let freed = 0;
-    let problem = "";
-    try {
-        for (const g of todo) {
-            if (job.stop)
-                break;
-            job.done++;
-            try {
-                const r = await (0, duplicates_1.removeExtras)(config, store, g.id, g.keep);
-                forgetRemoved(r.removed.map((x) => x.relativePath));
-                files += r.removed.length;
-                freed += r.freedBytes;
-            }
-            catch (err) {
-                problem = `Stopped at ${g.keep}: ${err instanceof Error ? err.message : String(err)}`;
-                break;
-            }
-        }
-        const summary = `Moved ${files} identical file(s) to the vault. Freed ${(0, format_1.formatBytes)(freed)}.${job.stop ? " Stopped by you." : ""}`;
-        (0, logger_1.log)(`Bulk duplicate removal: ${summary} ${problem}`);
-        if (problem)
-            res.status(500).json({ error: `${summary} ${problem}` });
-        else
-            res.json({ message: summary });
-    }
-    finally {
-        working = false;
-        endJob();
-    }
-});
-// Put a removed file back from the vault.
-app.post("/api/duplicates/restore", async (req, res) => {
-    if (working) {
-        res.status(409).json({ error: "Another job is running. Please wait for it to finish." });
-        return;
-    }
-    working = true;
-    try {
-        const message = await (0, duplicates_1.restoreRemoved)(config, (0, duplicates_1.loadDupStore)(), String(req.body?.id ?? ""));
-        res.json({ message: `${message} Click Scan folder to list it again.` });
-    }
-    catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        (0, logger_1.log)(`Restore duplicate FAILED: ${message}`);
-        res.status(500).json({ error: message });
-    }
-    finally {
-        working = false;
-        endJob();
-    }
-});
-// Files that left the images folder are no longer in the Images / Documents lists.
-function forgetRemoved(paths) {
-    const gone = new Set(paths);
-    const state = (0, state_1.loadState)();
-    state.images = state.images.filter((i) => !gone.has(i.relativePath));
-    state.documents = state.documents.filter((d) => !gone.has(d.relativePath));
-    (0, state_1.saveState)(state);
-}
-// Only files that are part of a duplicate group can be shown (preview or full size).
-function dupFile(relativePath) {
-    for (const g of (0, duplicates_1.loadDupStore)().result?.groups ?? []) {
-        const f = g.files.find((x) => x.relativePath === relativePath);
-        if (f) {
-            const abs = (0, paths_1.safeJoin)(config.imagesFolder, f.relativePath);
-            return fs_1.default.existsSync(abs) ? { abs, type: f.type } : null;
-        }
-    }
-    return null;
-}
-app.get("/api/dup-thumb", async (req, res) => {
-    const f = dupFile(String(req.query.path ?? ""));
-    if (!f || f.type !== "image") {
-        res.status(404).send("No preview");
-        return;
-    }
-    try {
-        const small = await (0, sharp_1.default)(f.abs).rotate().resize({ width: 240, height: 240, fit: "inside" }).jpeg({ quality: 75 }).toBuffer();
-        res.set("Content-Type", "image/jpeg");
-        res.set("Cache-Control", "private, max-age=60");
-        res.send(small);
-    }
-    catch {
-        res.status(404).send("No preview");
-    }
-});
-app.get("/api/dup-file", (req, res) => {
-    const f = dupFile(String(req.query.path ?? ""));
-    if (!f) {
-        res.status(404).send("File not found");
-        return;
-    }
-    if (f.type === "pdf")
-        res.type("application/pdf");
-    res.sendFile(f.abs);
-});
-app.listen(PORT, () => {
-    (0, logger_1.log)(`Server started at http://localhost:${PORT}`);
-    (0, logger_1.log)(`Images: ${config.imagesFolder} | Vault: ${config.vaultFolder} | Work: ${config.workFolder}`);
 });

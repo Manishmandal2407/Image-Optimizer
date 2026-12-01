@@ -9,9 +9,10 @@ exports.restorePdf = restorePdf;
 const fs_1 = __importDefault(require("fs"));
 const path_1 = __importDefault(require("path"));
 const paths_1 = require("./paths");
-const format_1 = require("./format");
 const logger_1 = require("./logger");
-const replacer_1 = require("./replacer");
+const hash_1 = require("./hash");
+const swap_1 = require("./swap");
+const shrink_1 = require("./shrink");
 const pdfCommon_1 = require("./pdfCommon");
 // Open a PDF and return its page count. Throws a plain-words error if it cannot be opened.
 async function pageCount(file) {
@@ -26,80 +27,63 @@ function smallerPdfPath(config, relativePath) {
 }
 // ---------- USE SMALLER VERSION (PDF) ----------
 async function useSmallerPdf(config, doc) {
+    (0, swap_1.assertNoAttention)(config); // an interrupted earlier job must be resolved first
     const original = (0, paths_1.safeJoin)(config.imagesFolder, doc.relativePath);
     const smaller = smallerPdfPath(config, doc.relativePath);
     const vaultFile = (0, paths_1.safeJoin)(config.vaultFolder, doc.relativePath);
     // Checks before we touch anything.
+    if (!(0, shrink_1.isSelected)(config, "pdf"))
+        throw new Error((0, shrink_1.notSelectedMessage)("pdf"));
     if (!doc.smaller)
         throw new Error("There is no smaller copy yet. Click Make smaller copy first.");
     if (doc.outcome?.action === "replaced")
         throw new Error("This PDF was already replaced.");
+    if (!doc.smaller.candidateSha256)
+        throw new Error("This copy was made by an older version and cannot be checked by fingerprint. Click Make again.");
     if (!fs_1.default.existsSync(original) || fs_1.default.statSync(original).size !== doc.sizeBytes) {
         throw new Error("The PDF changed or disappeared since the smaller copy was made. Click Make again.");
     }
-    const originalHash = await (0, replacer_1.sha256)(original);
+    const originalHash = await (0, hash_1.sha256)(original);
     if (originalHash !== doc.smaller.originalSha256) {
         throw new Error("The PDF changed since the smaller copy was made. Click Make again.");
     }
     if (!fs_1.default.existsSync(smaller) || fs_1.default.statSync(smaller).size !== doc.smaller.sizeBytes) {
         throw new Error("The smaller copy is missing or changed. Click Make again.");
     }
+    const smallerHash = await (0, hash_1.sha256)(smaller);
+    if (smallerHash !== doc.smaller.candidateSha256)
+        throw new Error("The smaller copy changed since it was checked. Click Make again.");
     const pages = await pageCount(original);
     if ((await pageCount(smaller)) !== pages)
         throw new Error("The smaller copy has a different number of pages. Not safe to use.");
-    const smallerHash = await (0, replacer_1.sha256)(smaller);
-    // a) Copy the original into the vault and check the copy is identical.
-    fs_1.default.mkdirSync(path_1.default.dirname(vaultFile), { recursive: true });
-    if (fs_1.default.existsSync(vaultFile)) {
-        if ((await (0, replacer_1.sha256)(vaultFile)) !== originalHash) {
-            throw new Error(`The vault already holds a different file at ${vaultFile}. It was NOT overwritten. ` +
-                `Move or rename that vault file and try again.`);
-        }
-        (0, logger_1.log)("  vault already has an identical copy, reusing it");
-    }
-    else {
-        fs_1.default.copyFileSync(original, vaultFile, fs_1.default.constants.COPYFILE_EXCL);
-        if ((await (0, replacer_1.sha256)(vaultFile)) !== originalHash) {
-            fs_1.default.rmSync(vaultFile); // remove the bad copy (it is OUR file in the vault)
-            throw new Error("The vault copy did not match the original (SHA-256). Nothing was changed.");
-        }
-    }
+    (0, swap_1.checkRecoveryCapacity)(config, "replace", doc.smaller.sizeBytes, doc.sizeBytes);
+    await (0, swap_1.ensureVaultCopy)(original, vaultFile, originalHash);
     (0, logger_1.log)("  a) original PDF is safe in the vault and checked");
-    // b) + c) Smaller file next to the original under a temporary name, then swap.
-    await (0, replacer_1.copyAndSwap)(smaller, original, smallerHash, "sso-new");
-    (0, logger_1.log)("  b,c) smaller PDF swapped in under the same name");
-    // d) The new file must be exactly the vetted copy, and open with the same pages.
-    try {
-        if ((await (0, replacer_1.sha256)(original)) !== smallerHash)
-            throw new Error("the new file is not identical to the smaller copy");
-        if ((await pageCount(original)) !== pages)
-            throw new Error("the new file has a different number of pages");
-        (0, logger_1.log)("  d) new PDF checked: it opens and matches");
-    }
-    catch (err) {
-        const reason = err instanceof Error ? err.message : String(err);
-        (0, logger_1.log)(`  d) CHECK FAILED (${reason}), putting the original back`);
-        try {
-            await (0, replacer_1.copyAndSwap)(vaultFile, original, originalHash, "sso-back");
-        }
-        catch {
-            throw new Error(`The new file failed its check (${reason}) AND putting the original back failed. ` +
-                `Your original is safe in the vault: ${vaultFile}. Copy it back by hand.`);
-        }
-        throw new Error(`The new file failed its check (${reason}). The original was put back from the vault.`);
-    }
-    const afterBytes = fs_1.default.statSync(original).size;
-    return {
-        action: "replaced",
-        at: new Date().toISOString(),
+    const outcome = await (0, swap_1.performSwap)({
+        op: "replace",
+        kind: "pdf",
+        config,
+        relativePath: doc.relativePath,
+        live: original,
+        source: smaller,
+        vaultFile,
+        beforeSha: originalHash,
+        afterSha: smallerHash,
         beforeBytes: doc.sizeBytes,
-        afterBytes,
-        originalSha256: originalHash,
-        message: `Replaced with the smaller version. Saved ${(0, format_1.formatBytes)(doc.sizeBytes - afterBytes)}. Original is in the vault.`,
-    };
+        afterBytes: doc.smaller.sizeBytes,
+        verifyAfter: async () => {
+            if ((await (0, hash_1.sha256)(original)) !== smallerHash)
+                throw new Error("the new file is not identical to the smaller copy");
+            if ((await pageCount(original)) !== pages)
+                throw new Error("the new file has a different number of pages");
+        },
+    });
+    (0, logger_1.log)("  b-d) smaller PDF swapped in and checked");
+    return outcome;
 }
 // ---------- RESTORE ORIGINAL (PDF) ----------
 async function restorePdf(config, doc) {
+    (0, swap_1.assertNoAttention)(config); // an interrupted earlier job must be resolved first
     const o = doc.outcome;
     if (!o || o.action !== "replaced" || !o.originalSha256) {
         throw new Error("This PDF was not replaced by this app, so there is nothing to restore.");
@@ -108,24 +92,40 @@ async function restorePdf(config, doc) {
     const vaultFile = (0, paths_1.safeJoin)(config.vaultFolder, doc.relativePath);
     if (!fs_1.default.existsSync(vaultFile))
         throw new Error(`The vault copy is missing: ${vaultFile}`);
-    if ((await (0, replacer_1.sha256)(vaultFile)) !== o.originalSha256) {
+    if ((await (0, hash_1.sha256)(vaultFile)) !== o.originalSha256) {
         throw new Error(`The vault copy does not match what was saved (SHA-256). Not restoring. File: ${vaultFile}`);
     }
-    if (fs_1.default.existsSync(live) && fs_1.default.statSync(live).size !== o.afterBytes) {
-        throw new Error(`The file was changed after it was replaced, so it was NOT overwritten. ` +
+    if (!fs_1.default.existsSync(live))
+        throw new Error(`The live file is missing. The original is safe in the vault: ${vaultFile}`);
+    const liveHash = await (0, hash_1.sha256)(live);
+    let expectedLive = o.replacedSha256;
+    if (!expectedLive) {
+        const work = smallerPdfPath(config, doc.relativePath);
+        if (fs_1.default.existsSync(work))
+            expectedLive = await (0, hash_1.sha256)(work);
+    }
+    if (!expectedLive || liveHash !== expectedLive) {
+        throw new Error(`The file is not the one this app put there (it was changed after the replacement, or it cannot be verified), so it was NOT overwritten. ` +
             `The original is safe in the vault: ${vaultFile}`);
     }
-    await (0, replacer_1.copyAndSwap)(vaultFile, live, o.originalSha256, "sso-back");
-    if ((await (0, replacer_1.sha256)(live)) !== o.originalSha256) {
-        throw new Error(`The restored file did not match the original. The original is safe in the vault: ${vaultFile}`);
-    }
-    await pageCount(live); // must open as a PDF
-    const afterBytes = fs_1.default.statSync(live).size;
-    return {
-        action: "restored",
-        at: new Date().toISOString(),
+    (0, swap_1.checkRecoveryCapacity)(config, "restore", o.beforeBytes, 0);
+    const result = await (0, swap_1.performSwap)({
+        op: "restore",
+        kind: "pdf",
+        config,
+        relativePath: doc.relativePath,
+        live,
+        source: vaultFile,
+        vaultFile,
+        beforeSha: expectedLive,
+        afterSha: o.originalSha256,
         beforeBytes: o.afterBytes,
-        afterBytes,
-        message: "Original restored from the vault and checked.",
-    };
+        afterBytes: o.beforeBytes,
+        verifyAfter: async () => {
+            if ((await (0, hash_1.sha256)(live)) !== o.originalSha256)
+                throw new Error("the restored file did not match the original");
+            await pageCount(live); // must open as a PDF
+        },
+    });
+    return { ...result, beforeBytes: o.afterBytes, afterBytes: fs_1.default.statSync(live).size };
 }

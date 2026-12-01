@@ -5,6 +5,10 @@ export interface Config {
   imagesFolder: string;
   vaultFolder: string;
   workFolder: string;
+  // Optional safety settings (see README):
+  processing?: "lossless" | "lossy"; // default "lossless": only changes that are proven pixel-identical
+  allowVaultOnSameVolume?: boolean;   // default false: the vault must be on another drive
+  reserveBytes?: number;              // free space always kept on the images drive (default 256 MB)
 }
 
 // On Windows, "C:\Photos" and "c:\photos" are the same folder,
@@ -54,6 +58,16 @@ export function loadConfig(): Config {
         );
       }
     }
+  }
+
+  if (config.processing !== undefined && config.processing !== "lossless" && config.processing !== "lossy") {
+    throw new Error('config.json: "processing" must be "lossless" or "lossy".');
+  }
+  for (const flag of ["allowVaultOnSameVolume"] as const) {
+    if (config[flag] !== undefined && typeof config[flag] !== "boolean") throw new Error(`config.json: "${flag}" must be true or false.`);
+  }
+  if (config.reserveBytes !== undefined && (typeof config.reserveBytes !== "number" || config.reserveBytes < 0)) {
+    throw new Error('config.json: "reserveBytes" must be a number of bytes (0 or more).');
   }
 
   // The images folder must already exist (we never create it for you).

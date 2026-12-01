@@ -1,0 +1,42 @@
+[
+ {
+  "id": "E2E-1",
+  "title": "server reports safe defaults (lossless, duplicate removal off, not exclusive)",
+  "pass": true
+ },
+ {
+  "id": "E2E-2",
+  "title": "scan finds duplicates; /api/duplicates says removal is disabled",
+  "pass": true
+ },
+ {
+  "id": "B02-1",
+  "title": "duplicate removal (one group and bulk) is refused with 403; every file untouched",
+  "pass": true
+ },
+ {
+  "id": "E2E-3",
+  "title": "prepare: PNGs get lossless copies, the JPEG gets none (not lossy), counts say so",
+  "pass": true
+ },
+ {
+  "id": "B03-gate",
+  "title": "replace / restore / bulk replace are refused until exclusive access is confirmed",
+  "pass": true
+ },
+ {
+  "id": "E2E-4",
+  "title": "with exclusive access confirmed: replace works, restore gives a hash-identical original",
+  "pass": true
+ },
+ {
+  "id": "E2E-5",
+  "title": "bulk replace-green replaces the PNGs; lossless pixels identical to the vault copies",
+  "pass": true
+ },
+ {
+  "id": "E2E-6",
+  "title": "un-ticking exclusive access locks the buttons again",
+  "pass": true
+ }
+]

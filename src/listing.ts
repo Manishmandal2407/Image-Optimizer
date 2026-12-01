@@ -1,4 +1,8 @@
+import path from "path";
 import { ImageRecord, suggestFor, withSuggestions } from "./state";
+
+export type TypeFilter = "all" | "png" | "jpeg";
+const isPng = (img: ImageRecord) => path.extname(img.relativePath).toLowerCase() === ".png";
 
 // The size the file had before we did anything to it.
 function originalSize(img: ImageRecord): number {
@@ -31,18 +35,27 @@ export interface Summary {
   greenWaiting: number;  // green images you have not decided about
   savedBytes: number;    // space already saved
   couldSave: number;     // space we could still save
+  pngCount: number;      // PNG images in the list
+  jpegCount: number;     // JPG / JPEG images in the list
+  readyPng: number;      // PNG images with a smaller copy
+  readyJpeg: number;     // JPG / JPEG images with a smaller copy
 }
 
 export function summarize(images: ImageRecord[]): Summary {
   const s: Summary = {
     count: images.length, totalBytes: 0, baseBytes: 0, readyCount: 0, replacedCount: 0,
     keptCount: 0, decidedCount: 0, greenWaiting: 0, savedBytes: 0, couldSave: 0,
+    pngCount: 0, jpegCount: 0, readyPng: 0, readyJpeg: 0,
   };
   for (const img of images) {
     const o = img.outcome;
     s.totalBytes += img.sizeBytes;
     s.baseBytes += originalSize(img);
-    if (img.smaller) s.readyCount++;
+    if (isPng(img)) s.pngCount++; else s.jpegCount++;
+    if (img.smaller) {
+      s.readyCount++;
+      if (isPng(img)) s.readyPng++; else s.readyJpeg++;
+    }
     if (o?.action === "replaced") {
       s.replacedCount++;
       s.savedBytes += o.beforeBytes - o.afterBytes;
@@ -60,7 +73,8 @@ export function summarize(images: ImageRecord[]): Summary {
 
 export type ListView = "list" | "review" | "results";
 
-export function pageOf(images: ImageRecord[], view: ListView, page: number, size: number) {
+export function pageOf(all: ImageRecord[], view: ListView, page: number, size: number, type: TypeFilter = "all") {
+  const images = type === "all" ? all : all.filter((img) => (type === "png") === isPng(img));
   let rows: ImageRecord[];
   if (view === "review") {
     rows = images.filter((img) => img.smaller).sort(biggestSavingFirst);

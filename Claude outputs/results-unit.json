@@ -1,0 +1,117 @@
+[
+ {
+  "id": "BASE-1",
+  "title": "lossless PNG: replace, then restore gives a hash-identical original",
+  "pass": true
+ },
+ {
+  "id": "B04-1",
+  "title": "truncated PNG candidate (with matching recorded hashes) is refused; live file untouched",
+  "pass": true
+ },
+ {
+  "id": "B04-2",
+  "title": "unrelated candidate image (same size, different picture) is refused in lossless mode",
+  "pass": true
+ },
+ {
+  "id": "B04-3",
+  "title": "changed original or changed candidate (stored hashes) is refused",
+  "pass": true
+ },
+ {
+  "id": "B04-4",
+  "title": "16-bit grayscale PNG is never converted to 8-bit RGB (copy is identical 16-bit or none is made)",
+  "pass": true
+ },
+ {
+  "id": "B04-5",
+  "title": "JPEG: no copy in lossless mode; in lossy mode it is allowed but flagged lossy and geometry-checked",
+  "pass": true
+ },
+ {
+  "id": "B03-1",
+  "title": "write by another program after the vault copy is verified: newer content is kept, not lost",
+  "pass": true
+ },
+ {
+  "id": "B03-2",
+  "title": "write that lands during the swap (after aside, before install): both versions kept, nothing lost",
+  "pass": true
+ },
+ {
+  "id": "B03-3",
+  "title": "file modified in place between hash and aside (same size): detected, change kept",
+  "pass": true
+ },
+ {
+  "id": "B03-4",
+  "title": "restore refuses newer same-size content and newer different-size content (hash, not size)",
+  "pass": true
+ },
+ {
+  "id": "B01-1",
+  "title": "vault on the same drive as the images folder is refused by default",
+  "pass": true
+ },
+ {
+  "id": "B01-2",
+  "title": "not enough free space (images drive or vault) is refused before anything is touched",
+  "pass": true
+ },
+ {
+  "id": "B01-3",
+  "title": "disk full (ENOSPC) while copying to the vault / the temp file: original intact, no partial files",
+  "pass": true
+ },
+ {
+  "id": "B01-4",
+  "title": "after-swap check fails while the disk is completely full: rollback still works (it is a rename)",
+  "pass": true
+ },
+ {
+  "id": "B01-5",
+  "title": "restore under tight space: succeeds with exactly enough room, refuses below it, original hash-identical",
+  "pass": true
+ },
+ {
+  "id": "B05-before-swap",
+  "title": "power loss at \"before-swap\": next start recovers (original back), restore works",
+  "pass": true
+ },
+ {
+  "id": "B05-after-aside",
+  "title": "power loss at \"after-aside\": next start recovers (original back), restore works",
+  "pass": true
+ },
+ {
+  "id": "B05-after-link",
+  "title": "power loss at \"after-link\": next start recovers (swap recorded), restore works",
+  "pass": true
+ },
+ {
+  "id": "B05-before-state-save",
+  "title": "power loss at \"before-state-save\": next start recovers (swap recorded), restore works",
+  "pass": true
+ },
+ {
+  "id": "B05-restore-crash",
+  "title": "power loss during RESTORE (after the swap): next start records \"restored\"; file is the original",
+  "pass": true
+ },
+ {
+  "id": "B05-attention",
+  "title": "crash + the file was edited by someone before restart: nothing is touched, flagged, and replacing is blocked",
+  "pass": true
+ },
+ {
+  "id": "B05-log",
+  "title": "logging failure (log file and console both throw) cannot interrupt a replace or a rollback",
+  "pass": true
+ },
+ {
+  "id": "B05-journal-first",
+  "title": "if the recovery note cannot be written, nothing is changed",
+  "pass": true
+ }
+]

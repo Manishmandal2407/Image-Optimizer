@@ -48,6 +48,16 @@ function loadConfig() {
             }
         }
     }
+    if (config.processing !== undefined && config.processing !== "lossless" && config.processing !== "lossy") {
+        throw new Error('config.json: "processing" must be "lossless" or "lossy".');
+    }
+    for (const flag of ["allowVaultOnSameVolume"]) {
+        if (config[flag] !== undefined && typeof config[flag] !== "boolean")
+            throw new Error(`config.json: "${flag}" must be true or false.`);
+    }
+    if (config.reserveBytes !== undefined && (typeof config.reserveBytes !== "number" || config.reserveBytes < 0)) {
+        throw new Error('config.json: "reserveBytes" must be a number of bytes (0 or more).');
+    }
     // The images folder must already exist (we never create it for you).
     if (!fs_1.default.existsSync(config.imagesFolder) || !fs_1.default.statSync(config.imagesFolder).isDirectory()) {
         throw new Error(`imagesFolder does not exist: ${config.imagesFolder}`);

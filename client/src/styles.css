@@ -316,3 +316,22 @@ main { min-height: 0; min-width: 0; overflow-y: auto; overscroll-behavior: conta
 .lb-nav.next { right: 12px; }
 .lightbox footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 16px; border-top: 1px solid #edf0f4; font-size: 13.5px; }
 .lb-choose { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; cursor: pointer; }
+
+/* safety panel + notices */
+.safety .exclusive { display: flex; gap: 8px; align-items: flex-start; font-weight: 600; line-height: 1.35; margin: 6px 0; }
+.safety .exclusive input { margin-top: 3px; }
+.ledger .small { font-size: 12.5px; color: #5b6475; margin: 6px 0; }
+.ledger.alert { border: 2px solid #c0392b; background: #fdf1ef; }
+.ledger.alert h2 { color: #a5281b; }
+.notice.warn { background: #fff7e0; border: 1px solid #e3c36a; border-radius: 8px; padding: 10px 14px; margin: 10px 0; color: #5b4a10; }
+
+/* what to shrink */
+.shrink .kind { display: flex; gap: 8px; align-items: flex-start; margin: 8px 0; font-weight: 600; }
+.shrink .kind input { margin-top: 3px; }
+.shrink .kind small { display: block; font-weight: 400; color: #5b6475; font-size: 12.5px; }
+.shrink .kind small.lossy { color: #9a5b00; }
+
+/* file type filter */
+.typebar { display: flex; align-items: center; gap: 10px; margin: 4px 0 12px; }
+.typebar .cnt { font-weight: 500; opacity: .75; margin-left: 4px; }
+.shrink .kind .n { font-weight: 700; color: #5b6475; background: #eef0f5; border-radius: 10px; padding: 0 7px; font-size: 12px; }

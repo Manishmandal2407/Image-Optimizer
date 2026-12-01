@@ -1,9 +1,14 @@
 "use strict";
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.summarize = summarize;
 exports.pageOf = pageOf;
 exports.rangeCount = rangeCount;
+const path_1 = __importDefault(require("path"));
 const state_1 = require("./state");
+const isPng = (img) => path_1.default.extname(img.relativePath).toLowerCase() === ".png";
 // The size the file had before we did anything to it.
 function originalSize(img) {
     return img.outcome?.action === "replaced" ? img.outcome.beforeBytes : img.sizeBytes;
@@ -24,13 +29,23 @@ function summarize(images) {
     const s = {
         count: images.length, totalBytes: 0, baseBytes: 0, readyCount: 0, replacedCount: 0,
         keptCount: 0, decidedCount: 0, greenWaiting: 0, savedBytes: 0, couldSave: 0,
+        pngCount: 0, jpegCount: 0, readyPng: 0, readyJpeg: 0,
     };
     for (const img of images) {
         const o = img.outcome;
         s.totalBytes += img.sizeBytes;
         s.baseBytes += originalSize(img);
-        if (img.smaller)
+        if (isPng(img))
+            s.pngCount++;
+        else
+            s.jpegCount++;
+        if (img.smaller) {
             s.readyCount++;
+            if (isPng(img))
+                s.readyPng++;
+            else
+                s.readyJpeg++;
+        }
         if (o?.action === "replaced") {
             s.replacedCount++;
             s.savedBytes += o.beforeBytes - o.afterBytes;
@@ -47,7 +62,8 @@ function summarize(images) {
     }
     return s;
 }
-function pageOf(images, view, page, size) {
+function pageOf(all, view, page, size, type = "all") {
+    const images = type === "all" ? all : all.filter((img) => (type === "png") === isPng(img));
     let rows;
     if (view === "review") {
         rows = images.filter((img) => img.smaller).sort(biggestSavingFirst);

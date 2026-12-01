@@ -18,6 +18,40 @@
 
 <div class="layout">
   <aside class="rail">
+    @if (safety().attention.length > 0) {
+      <section class="ledger alert" role="alert">
+        <h2>Needs your attention</h2>
+        <p>An earlier job was interrupted and {{ safety().attention.length }} file(s) need a person to look at them. Replacing and restoring are blocked until this is resolved.</p>
+        @for (a of safety().attention; track a.id) {
+          <p class="small"><strong>{{ a.relativePath }}</strong><br>{{ a.note }}</p>
+        }
+        <button class="btn" (click)="checkRecovery()" [disabled]="busy()">Check again</button>
+      </section>
+    }
+    <section class="ledger safety">
+      <h2>Before you replace anything</h2>
+      <label class="exclusive">
+        <input type="checkbox" [checked]="safety().exclusive" (change)="setExclusive($event)">
+        Medcross and every other program that uses these folders is stopped
+      </label>
+      <p class="small">Replace and Restore stay locked until you tick this, so no other program can change a file while it is swapped.</p>
+    </section>
+    <section class="ledger shrink">
+      <h2>What to shrink</h2>
+      <label class="kind">
+        <input type="checkbox" [checked]="safety().shrink.png" [disabled]="busy()" (change)="setShrink('png', $event)">
+        <span>PNG <small>lossless: every pixel is proven identical</small></span>
+      </label>
+      <label class="kind">
+        <input type="checkbox" [checked]="safety().shrink.jpeg" [disabled]="busy()" (change)="setShrink('jpeg', $event)">
+        <span>JPEG / JPG <small class="lossy">lossy: loses a little detail for good</small></span>
+      </label>
+      <label class="kind">
+        <input type="checkbox" [checked]="safety().shrink.pdf" [disabled]="busy()" (change)="setShrink('pdf', $event)">
+        <span>PDF pictures <small class="lossy">lossy: pictures inside are recompressed</small></span>
+      </label>
+      <p class="small">Applies to Make smaller copies and Replace. Restore always works. After a restart only PNG is ticked again.</p>
+    </section>
     <section class="ledger">
       <h2>Space saved</h2>
       <p class="big">{{ formatSize(savedBytes()) }}</p>
@@ -28,9 +62,6 @@
       <dl>
         <div><dt>Library now</dt><dd>{{ summary().count }} images, {{ formatSize(totalBytes()) }}</dd></div>
         <div><dt>PDFs</dt><dd>{{ docSummary().count }} PDFs, {{ formatSize(docSummary().totalBytes) }}</dd></div>
-        @if (dupData().searched) {
-          <div><dt>Duplicates</dt><dd>{{ dupData().totals.groups }} groups, {{ formatSize(dupData().totals.reclaimBytes) }}</dd></div>
-        }
         <div><dt>Replaced so far</dt><dd>{{ replacedCount() }}</dd></div>
         <div><dt>Could still save</dt><dd>{{ formatSize(couldSave()) }}</dd></div>
       </dl>
@@ -41,7 +72,7 @@
         <span class="n">1</span>
         <div>
           <h3>Scan folder</h3>
-          <p>Finds your JPG and PNG images and your PDFs, and looks for duplicates. Nothing is changed.</p>
+          <p>Finds your JPG and PNG images and your PDFs. Nothing is changed.</p>
           <button class="btn solid" (click)="scan()" [disabled]="busy()">Scan folder</button>
         </div>
       </li>
@@ -103,9 +134,20 @@
       <button [class.active]="view() === 'list'" (click)="show('list')">Images <span class="count">{{ summary().count }}</span></button>
       <button [class.active]="view() === 'review'" (click)="show('review')">Review <span class="count">{{ readyCount() }}</span></button>
       <button [class.active]="view() === 'documents'" (click)="show('documents')">Documents <span class="count">{{ docSummary().count }}</span></button>
-      <button [class.active]="view() === 'duplicates'" (click)="show('duplicates')">Duplicates <span class="count">{{ dupData().totals.groups }}</span></button>
       <button [class.active]="view() === 'results'" (click)="show('results')">Results</button>
     </nav>
+
+    @if (view() === 'list' || view() === 'results' || (view() === 'review' && reviewKind() === 'images')) {
+      <div class="typebar" role="group" aria-label="Show which kind of image">
+        <span class="muted">Show</span>
+        <div class="toggle">
+          <button [class.active]="typeFilter() === 'all'" (click)="setTypeFilter('all')">All <span class="cnt">{{ typeCount('all') }}</span></button>
+          <button [class.active]="typeFilter() === 'png'" (click)="setTypeFilter('png')">PNG <span class="cnt">{{ typeCount('png') }}</span></button>
+          <button [class.active]="typeFilter() === 'jpeg'" (click)="setTypeFilter('jpeg')">JPEG <span class="cnt">{{ typeCount('jpeg') }}</span></button>
+          <button (click)="show('documents')" title="PDFs are in the Documents tab">PDF <span class="cnt">{{ docSummary().count }}</span></button>
+        </div>
+      </div>
+    }
 
     @if (view() === 'review') {
       <section class="rpanel" aria-label="Review controls">
@@ -208,13 +250,6 @@
         [items]="docListData().items" [total]="docListData().total" [page]="docListData().page" [pageSize]="docListPageSize"
         [summary]="docSummary()" [report]="pdfReport()" [busy]="busy()"
         (check)="checkPdfs()" (prepare)="makePdfSmaller($event)" (pageChange)="goDocListPage($event)" />
-    } @else if (view() === 'duplicates') {
-      <app-duplicates
-        [data]="dupData()" [removed]="dupRemoved()" [kind]="dupKind()" [busy]="busy()"
-        [pageSize]="dupPageSize" [removedPageSize]="dupRemovedPageSize"
-        (find)="findDuplicates($event)" (remove)="removeDuplicates($event)" (removeExact)="removeIdenticalDuplicates()"
-        (restore)="restoreDuplicate($event)" (kindChange)="setDupKind($event)"
-        (pageChange)="goDupPage($event)" (removedPageChange)="goDupRemovedPage($event)" />
     } @else if (view() === 'results') {
       <app-results [items]="resultsData().items" [total]="resultsData().total" [page]="resultsData().page" [pageSize]="resultsPageSize"
         [summary]="summary()" [docs]="pdfDocs()" (pageChange)="goResultsPage($event)" />
