@@ -177,6 +177,7 @@ export interface Summary {
   greenWaiting: number;
   savedBytes: number;
   couldSave: number;
+  greenBytes: number; // space "Replace all green ones" would free
   pngCount: number;
   jpegCount: number;
   readyPng: number;
@@ -192,7 +193,7 @@ export interface ListPage {
 
 export const EMPTY_SUMMARY: Summary = {
   count: 0, totalBytes: 0, baseBytes: 0, readyCount: 0, replacedCount: 0,
-  keptCount: 0, decidedCount: 0, greenWaiting: 0, savedBytes: 0, couldSave: 0,
+  keptCount: 0, decidedCount: 0, greenWaiting: 0, savedBytes: 0, couldSave: 0, greenBytes: 0,
   pngCount: 0, jpegCount: 0, readyPng: 0, readyJpeg: 0,
 };
 export const EMPTY_PAGE: ListPage = { total: 0, page: 1, items: [] };

@@ -6,6 +6,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.summarize = summarize;
 exports.pageOf = pageOf;
 exports.rangeCount = rangeCount;
+exports.rangeTotals = rangeTotals;
 const path_1 = __importDefault(require("path"));
 const state_1 = require("./state");
 const isPng = (img) => path_1.default.extname(img.relativePath).toLowerCase() === ".png";
@@ -28,7 +29,7 @@ function biggestSavingFirst(a, b) {
 function summarize(images) {
     const s = {
         count: images.length, totalBytes: 0, baseBytes: 0, readyCount: 0, replacedCount: 0,
-        keptCount: 0, decidedCount: 0, greenWaiting: 0, savedBytes: 0, couldSave: 0,
+        keptCount: 0, decidedCount: 0, greenWaiting: 0, savedBytes: 0, couldSave: 0, greenBytes: 0,
         pngCount: 0, jpegCount: 0, readyPng: 0, readyJpeg: 0,
     };
     for (const img of images) {
@@ -54,8 +55,11 @@ function summarize(images) {
             s.keptCount++;
         if (o && o.action !== "failed")
             s.decidedCount++;
-        if (!o && (0, state_1.suggestFor)(img) === "green")
+        if (!o && (0, state_1.suggestFor)(img) === "green") {
             s.greenWaiting++;
+            if (img.smaller)
+                s.greenBytes += Math.max(0, originalSize(img) - img.smaller.sizeBytes);
+        }
         const open = !o || o.action === "restored" || o.action === "failed";
         if (img.smaller && open)
             s.couldSave += Math.max(0, originalSize(img) - img.smaller.sizeBytes);
@@ -82,9 +86,21 @@ function pageOf(all, view, page, size, type = "all") {
 }
 // How many images "Replace by saving" would replace (same rule as the server uses to do it).
 function rangeCount(images, from, to, minSsim) {
-    return images.filter((img) => !img.outcome &&
-        img.smaller !== undefined &&
-        img.smaller.savingPercent >= from &&
-        img.smaller.savingPercent <= to &&
-        img.smaller.ssim >= minSsim).length;
+    return rangeTotals(images, from, to, minSsim).n;
+}
+// How many images the "Replace by saving" filter matches, and the space replacing them would free.
+function rangeTotals(images, from, to, minSsim) {
+    let n = 0;
+    let bytes = 0;
+    for (const img of images) {
+        if (!img.outcome &&
+            img.smaller !== undefined &&
+            img.smaller.savingPercent >= from &&
+            img.smaller.savingPercent <= to &&
+            img.smaller.ssim >= minSsim) {
+            n++;
+            bytes += Math.max(0, originalSize(img) - img.smaller.sizeBytes);
+        }
+    }
+    return { n, bytes };
 }

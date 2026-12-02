@@ -97,10 +97,15 @@ app.get("/api/range-count", (req, res) => {
     const from = Number(req.query.from);
     const to = Number(req.query.to);
     if (!Number.isFinite(from) || !Number.isFinite(to) || from < 0 || to > 100 || from > to) {
-        res.json({ n: 0 });
+        res.json({ n: 0, bytes: 0 });
         return;
     }
-    res.json({ n: (0, listing_1.rangeCount)((0, state_1.loadState)().images, from, to, MIN_SSIM_FOR_RANGE) });
+    const ss = req.query.minSsim === undefined ? MIN_SSIM_FOR_RANGE : Number(req.query.minSsim);
+    if (!Number.isFinite(ss) || ss < 0 || ss > 1) {
+        res.json({ n: 0, bytes: 0 });
+        return;
+    }
+    res.json((0, listing_1.rangeTotals)((0, state_1.loadState)().images, from, to, ss));
 });
 // PREPARE: make a smaller copy (in workFolder) of every image and every PDF >= 500 KB.
 // Originals are only read, never changed.
@@ -284,8 +289,64 @@ app.post("/api/prepare", async (_req, res) => {
     let sinceSave = 0;
     let lastSave = Date.now();
     let stopped = false;
-    const pdfTicked = (0, shrink_1.isSelected)(config, "pdf");
-    startJob("Making smaller copies", state.images.filter((i) => (0, shrink_1.isSelected)(config, (0, shrink_1.kindOf)(i.relativePath))).length + (pdfTicked ? state.documents.length : 0));
+    // Work out first which files really need work, so the progress bar and the time estimate count only those.
+    // Files that are not ticked, too small, already done or known to have no safe copy are counted here and skipped.
+    const pdfWorkDir = path_1.default.join(config.workFolder, "pdf");
+    const todoImages = state.images.filter((img) => {
+        if (!(0, shrink_1.isSelected)(config, (0, shrink_1.kindOf)(img.relativePath))) {
+            counts.notSelected++;
+            return false;
+        }
+        if (img.outcome?.action === "replaced") {
+            counts.alreadyDone++;
+            return false;
+        }
+        if (img.sizeBytes < MIN_SIZE_BYTES) {
+            counts.tooSmall++;
+            return false;
+        }
+        if (img.noCopyReason && !img.smaller) {
+            counts.noCopy++;
+            return false;
+        }
+        try {
+            if (img.smaller?.candidateSha256 && img.smaller.originalSha256 && fs_1.default.existsSync((0, paths_1.safeJoin)(config.workFolder, img.relativePath))) {
+                counts.alreadyDone++;
+                return false;
+            }
+        }
+        catch {
+            // a bad path: let the normal work below report it
+        }
+        return true;
+    });
+    const todoDocs = !(0, shrink_1.isSelected)(config, "pdf")
+        ? (counts.notSelected += state.documents.length, [])
+        : state.documents.filter((doc) => {
+            if (doc.outcome?.action === "replaced") {
+                counts.pdfAlreadyDone++;
+                return false;
+            }
+            if (doc.sizeBytes < MIN_SIZE_BYTES) {
+                counts.pdfTooSmall++;
+                return false;
+            }
+            try {
+                if (doc.smaller && fs_1.default.existsSync((0, paths_1.safeJoin)(pdfWorkDir, doc.relativePath))) {
+                    counts.pdfAlreadyDone++;
+                    return false;
+                }
+            }
+            catch {
+                // a bad path: let the normal work below report it
+            }
+            if (doc.noCopyReason && !doc.smaller) {
+                counts.pdfNoCopy++;
+                return false;
+            }
+            return true;
+        });
+    startJob("Making smaller copies", todoImages.length + todoDocs.length);
     try {
         (0, logger_1.log)(`Making smaller copies started (${state.images.length} images and ${state.documents.length} PDFs in list)`);
         // Several files are worked on at the same time (the slow part is compressing and comparing).
@@ -443,10 +504,10 @@ app.post("/api/prepare", async (_req, res) => {
             }
         };
         (0, logger_1.log)(`Working on ${PREPARE_PARALLEL} image(s) at a time`);
-        stopped = await runPool(state.images, PREPARE_PARALLEL, doImage);
+        stopped = await runPool(todoImages, PREPARE_PARALLEL, doImage);
         // Now the PDFs (only the big JPEG pictures inside are made smaller). PDFs use more memory, so fewer at once.
         if (!stopped)
-            stopped = await runPool(state.documents, Math.min(2, PREPARE_PARALLEL), doPdf);
+            stopped = await runPool(todoDocs, Math.min(2, PREPARE_PARALLEL), doPdf);
         (0, state_1.saveState)(state);
         (0, logger_1.log)(`Making smaller copies ${stopped ? "STOPPED by you" : "finished"}: ${JSON.stringify(counts)}`);
         res.json({ ...counts, stopped, totals: (0, listing_1.summarize)(state.images), documents: state.documents });
@@ -789,9 +850,9 @@ app.post("/api/replace-green", async (_req, res) => {
     await bulkReplace(res, "green images", (images) => images.filter((img) => (0, state_2.suggestFor)(img) === "green" && !img.outcome));
 });
 // REPLACE BY SAVING: images whose saving is inside the range you typed
-// (for example 15 to 20 %) AND whose SSIM is at least 0.95. Only images you
-// have not decided about yet.
-const MIN_SSIM_FOR_RANGE = 0.95;
+// (for example 15 to 20 %) AND whose SSIM is at least the number you typed
+// (0.99 if none was sent). Only images you have not decided about yet.
+const MIN_SSIM_FOR_RANGE = 0.99;
 app.post("/api/replace-range", async (req, res) => {
     const from = Number(req.body?.fromPercent);
     const to = Number(req.body?.toPercent);
@@ -801,11 +862,16 @@ app.post("/api/replace-range", async (req, res) => {
         });
         return;
     }
-    await bulkReplace(res, `images saving ${from}% to ${to}% with SSIM ${MIN_SSIM_FOR_RANGE} or higher`, (images) => images.filter((img) => !img.outcome &&
+    const minSsim = req.body?.minSsim === undefined ? MIN_SSIM_FOR_RANGE : Number(req.body.minSsim);
+    if (!Number.isFinite(minSsim) || minSsim < 0 || minSsim > 1) {
+        res.status(400).json({ error: "Please type the lowest SSIM as a number from 0 to 1, for example 0.99." });
+        return;
+    }
+    await bulkReplace(res, `images saving ${from}% to ${to}% with SSIM ${minSsim} or higher`, (images) => images.filter((img) => !img.outcome &&
         img.smaller !== undefined &&
         img.smaller.savingPercent >= from &&
         img.smaller.savingPercent <= to &&
-        img.smaller.ssim >= MIN_SSIM_FOR_RANGE));
+        img.smaller.ssim >= minSsim));
 });
 // THUMB: a small preview picture for the lists. Read-only: it only reads the
 // original and sends back a tiny version. Nothing is written to disk.

@@ -20,6 +20,15 @@ interface Folders { imagesFolder: string; vaultFolder: string; workFolder: strin
 interface HealthResponse { folders: Folders }
 interface ScanResponse { count: number; totalBytes: number; pdfCount: number; pdfBytes: number; warnings: string[]; totals: Summary }
 interface ActionResponse { message: string; totals: Summary }
+function formatDuration(totalSeconds: number): string {
+  const minutes = Math.max(1, Math.round(totalSeconds / 60));
+  if (minutes < 60) return minutes + ' min';
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  if (h >= 48) return Math.round(h / 24) + ' days';
+  return h + ' h ' + (m > 0 ? m + ' min' : '').trim();
+}
+
 interface Progress { active: boolean; label: string; done: number; total: number; stopping: boolean }
 interface PrepareResponse {
   stopped: boolean; made: number; alreadyDone: number; tooSmall: number; noCopy: number; notSelected: number; failed: number;
@@ -43,6 +52,7 @@ export class App {
   listData = signal<ListPage>(EMPTY_PAGE);
   reviewData = signal<ListPage>(EMPTY_PAGE);
   resultsData = signal<ListPage>(EMPTY_PAGE);
+  rangeBytes = signal(0); // space "Replace by saving" would free now
   rangeCount = signal(0); // how many images "Replace by saving" would replace now
   folders = signal<Folders | null>(null);
   view = signal<'list' | 'review' | 'documents' | 'results'>('list'); // which tab is showing
@@ -52,13 +62,15 @@ export class App {
   pdfResults = signal<Record<string, PdfPrepareResult>>({}); // smaller PDF copies made so far, by file
   pdfDocs = signal<Record<string, PdfDoc>>({}); // what the server remembers about each PDF, by file
   busy = signal(false);
+  etaText = signal(''); // time left for a long job (an estimate)
+  private etaSamples: { t: number; done: number; total: number }[] = [];
   progress = signal<Progress | null>(null); // how far a long job is (null for quick jobs)
   busyText = signal('');
   infoMessage = signal('');
   errorMessage = signal('');
   pdfConfirmOpen = signal(false); // the "Replace N PDFs?" dialog
   confirmOpen = signal(false); // the "Replace N images?" dialog
-  rangeRequest = signal<{ from: number; to: number; n: number } | null>(null); // the same, for "Replace by saving"
+  rangeRequest = signal<{ from: number; to: number; ssim: number; n: number; bytes: number } | null>(null); // the same, for "Replace by saving"
 
   // What the Review tab shows: the images or the PDFs.
   reviewKind = signal<'images' | 'pdfs'>('images');
@@ -66,11 +78,12 @@ export class App {
   // "Replace by saving": the range you type (starts at 15 to 20 %).
   fromPct = signal(15);
   toPct = signal(20);
-  readonly minSsim = 0.95; // must match the server
+  ssimMin = signal(0.99); // lowest SSIM the range replace accepts
   rangeValid = computed(() => {
     const from = this.fromPct();
     const to = this.toPct();
-    return Number.isFinite(from) && Number.isFinite(to) && from >= 0 && to <= 100 && from <= to;
+    const ss = this.ssimMin();
+    return Number.isFinite(from) && Number.isFinite(to) && from >= 0 && to <= 100 && from <= to && Number.isFinite(ss) && ss >= 0 && ss <= 1;
   });
   docListPage = signal(1);
   docReviewPage = signal(1);
@@ -91,6 +104,7 @@ export class App {
   replacedCount = computed(() => this.summary().replacedCount + this.docSummary().replacedCount);
   decidedCount = computed(() => this.summary().decidedCount + this.docSummary().decidedCount);
   greenWaiting = computed(() => this.summary().greenWaiting);
+  greenBytes = computed(() => this.summary().greenBytes);
   savedBytes = computed(() => this.summary().savedBytes + this.docSummary().savedBytes);
   couldSave = computed(() => this.summary().couldSave + this.docSummary().couldSave);
   baseBytes = computed(() => this.summary().baseBytes + this.docSummary().baseBytes);
@@ -102,7 +116,7 @@ export class App {
   reviewPageSize = REVIEW_PAGE_SIZE;
   resultsPageSize = RESULTS_PAGE_SIZE;
   private pageWanted = { list: 1, review: 1, results: 1 };
-  private range = { from: 15, to: 20 };
+  private range = { from: 15, to: 20, ssim: 0.99 };
 
   // Switch tab and fetch what that tab shows.
   show(view: 'list' | 'review' | 'documents' | 'results') {
@@ -149,20 +163,24 @@ export class App {
   setTo(event: Event) {
     this.toPct.set(Number((event.target as HTMLInputElement).value));
   }
+  setSsim(event: Event) {
+    this.ssimMin.set(Number((event.target as HTMLInputElement).value));
+  }
   askRange() {
-    this.askReplaceRange({ from: this.fromPct(), to: this.toPct(), n: this.rangeCount() });
+    this.askReplaceRange({ from: this.fromPct(), to: this.toPct(), ssim: this.ssimMin(), n: this.rangeCount(), bytes: this.rangeBytes() });
   }
 
   // Whenever the range changes, ask the server how many images it covers.
-  setRange(r: { from: number; to: number }) {
+  setRange(r: { from: number; to: number; ssim: number }) {
     this.range = r;
     void this.loadRangeCount();
   }
 
   private async loadRangeCount() {
     try {
-      const r = await firstValueFrom(this.http.get<{ n: number }>(`/api/range-count?from=${this.range.from}&to=${this.range.to}`));
+      const r = await firstValueFrom(this.http.get<{ n: number; bytes: number }>(`/api/range-count?from=${this.range.from}&to=${this.range.to}&minSsim=${this.range.ssim}`));
       this.rangeCount.set(r.n);
+      this.rangeBytes.set(r.bytes);
     } catch {
       // the next click will explain a server problem
     }
@@ -264,24 +282,51 @@ export class App {
   constructor() {
     void this.loadFolders();
     effect(() => {
-      if (this.rangeValid()) this.setRange({ from: this.fromPct(), to: this.toPct() });
+      if (this.rangeValid()) this.setRange({ from: this.fromPct(), to: this.toPct(), ssim: this.ssimMin() });
     });
     // While a job is running, ask the server once a second how far it is.
     effect((onCleanup) => {
       if (!this.busy()) {
         this.progress.set(null);
+        this.updateEta(null);
         return;
       }
       const timer = setInterval(async () => {
         try {
           const p = await firstValueFrom(this.http.get<Progress>('/api/progress'));
           this.progress.set(p.active && p.total > 0 ? p : null);
+          this.updateEta(p.active && p.total > 0 ? p : null);
         } catch {
           // ignore: the job's own answer will explain a server problem
         }
       }, 1000);
       onCleanup(() => clearInterval(timer));
     });
+  }
+
+  // Time left = files left divided by the speed of the last few minutes. Only an estimate:
+  // the speed changes with how busy the PC is.
+  private updateEta(p: Progress | null) {
+    if (!p) {
+      this.etaSamples = [];
+      this.etaText.set('');
+      return;
+    }
+    const now = Date.now();
+    if (this.etaSamples.length > 0 && this.etaSamples[this.etaSamples.length - 1].total !== p.total) this.etaSamples = [];
+    this.etaSamples.push({ t: now, done: p.done, total: p.total });
+    this.etaSamples = this.etaSamples.filter((x) => now - x.t <= 3 * 60 * 1000);
+    const first = this.etaSamples[0];
+    const seconds = (now - first.t) / 1000;
+    const finished = p.done - first.done;
+    if (p.done >= p.total) {
+      this.etaText.set('');
+    } else if (seconds < 20 || finished <= 0) {
+      this.etaText.set('Estimating the time left...');
+    } else {
+      const left = Math.round((p.total - p.done) / (finished / seconds));
+      this.etaText.set('About ' + formatDuration(left) + ' left (estimate)');
+    }
   }
 
   // "Stop": the job finishes the file it is on, then stops before the next one.
@@ -465,7 +510,7 @@ export class App {
   }
 
   // "Replace by saving": confirm first, then replace every image in the range.
-  askReplaceRange(request: { from: number; to: number; n: number }) {
+  askReplaceRange(request: { from: number; to: number; ssim: number; n: number; bytes: number }) {
     if (request.n > 0) this.rangeRequest.set(request);
   }
 
@@ -475,8 +520,8 @@ export class App {
     if (!r) return;
     await this.action(
       '/api/replace-range',
-      { fromPercent: r.from, toPercent: r.to },
-      `Replacing ${r.n} image(s) that save ${r.from}% to ${r.to}%, one at a time. Please wait.`
+      { fromPercent: r.from, toPercent: r.to, minSsim: r.ssim },
+      `Replacing ${r.n} image(s) that save ${r.from}% to ${r.to}% (SSIM ${r.ssim} or higher), one at a time. Please wait.`
     );
   }
 

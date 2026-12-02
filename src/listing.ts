@@ -35,6 +35,7 @@ export interface Summary {
   greenWaiting: number;  // green images you have not decided about
   savedBytes: number;    // space already saved
   couldSave: number;     // space we could still save
+  greenBytes: number;    // space "Replace all green ones" would free
   pngCount: number;      // PNG images in the list
   jpegCount: number;     // JPG / JPEG images in the list
   readyPng: number;      // PNG images with a smaller copy
@@ -44,7 +45,7 @@ export interface Summary {
 export function summarize(images: ImageRecord[]): Summary {
   const s: Summary = {
     count: images.length, totalBytes: 0, baseBytes: 0, readyCount: 0, replacedCount: 0,
-    keptCount: 0, decidedCount: 0, greenWaiting: 0, savedBytes: 0, couldSave: 0,
+    keptCount: 0, decidedCount: 0, greenWaiting: 0, savedBytes: 0, couldSave: 0, greenBytes: 0,
     pngCount: 0, jpegCount: 0, readyPng: 0, readyJpeg: 0,
   };
   for (const img of images) {
@@ -62,7 +63,10 @@ export function summarize(images: ImageRecord[]): Summary {
     }
     if (o?.action === "kept") s.keptCount++;
     if (o && o.action !== "failed") s.decidedCount++;
-    if (!o && suggestFor(img) === "green") s.greenWaiting++;
+    if (!o && suggestFor(img) === "green") {
+      s.greenWaiting++;
+      if (img.smaller) s.greenBytes += Math.max(0, originalSize(img) - img.smaller.sizeBytes);
+    }
     const open = !o || o.action === "restored" || o.action === "failed";
     if (img.smaller && open) s.couldSave += Math.max(0, originalSize(img) - img.smaller.sizeBytes);
   }
@@ -92,12 +96,24 @@ export function pageOf(all: ImageRecord[], view: ListView, page: number, size: n
 
 // How many images "Replace by saving" would replace (same rule as the server uses to do it).
 export function rangeCount(images: ImageRecord[], from: number, to: number, minSsim: number): number {
-  return images.filter(
-    (img) =>
+  return rangeTotals(images, from, to, minSsim).n;
+}
+
+// How many images the "Replace by saving" filter matches, and the space replacing them would free.
+export function rangeTotals(images: ImageRecord[], from: number, to: number, minSsim: number): { n: number; bytes: number } {
+  let n = 0;
+  let bytes = 0;
+  for (const img of images) {
+    if (
       !img.outcome &&
       img.smaller !== undefined &&
       img.smaller.savingPercent >= from &&
       img.smaller.savingPercent <= to &&
       img.smaller.ssim >= minSsim
-  ).length;
+    ) {
+      n++;
+      bytes += Math.max(0, originalSize(img) - img.smaller.sizeBytes);
+    }
+  }
+  return { n, bytes };
 }

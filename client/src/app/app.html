@@ -63,8 +63,10 @@
         <div><dt>Library now</dt><dd>{{ summary().count }} images, {{ formatSize(totalBytes()) }}</dd></div>
         <div><dt>PDFs</dt><dd>{{ docSummary().count }} PDFs, {{ formatSize(docSummary().totalBytes) }}</dd></div>
         <div><dt>Replaced so far</dt><dd>{{ replacedCount() }}</dd></div>
-        <div><dt>Could still save</dt><dd>{{ formatSize(couldSave()) }}</dd></div>
+        <div><dt>If you replace every image that has a smaller copy</dt><dd>{{ formatSize(couldSave()) }}</dd></div>
+        <div><dt>Safe ones only (green: SSIM 0.99+, saves 5%+)</dt><dd>{{ formatSize(greenBytes()) }}</dd></div>
       </dl>
+      <p class="small">These are estimates: original size minus smaller copy. Replaced originals are also kept in the vault, so the disks only get emptier once you delete the vault copies.</p>
     </section>
 
     <ol class="flow">
@@ -106,7 +108,7 @@
           @if (progress(); as p) {
             <div class="pbar"><i [style.width.%]="progressPct()"></i></div>
             <div class="ptext">
-              <span>{{ p.done }} of {{ p.total }}</span>
+              <span>{{ p.done }} of {{ p.total }}@if (etaText()) { · {{ etaText() }}}</span>
               <button class="btn" (click)="stop()" [disabled]="p.stopping">
                 {{ p.stopping ? 'Stopping after this file...' : 'Stop' }}
               </button>
@@ -189,7 +191,7 @@
             </div>
             <div class="act-ctl">
               @if (reviewKind() === 'images') {
-                <button class="btn save" (click)="askReplaceGreen()" [disabled]="busy() || greenWaiting() === 0">Replace {{ greenWaiting() }} images</button>
+                <button class="btn save" (click)="askReplaceGreen()" [disabled]="busy() || greenWaiting() === 0">Replace {{ greenWaiting() }} images (frees {{ formatSize(greenBytes()) }})</button>
               } @else {
                 <button class="btn save" (click)="askReplaceReadyPdfs()" [disabled]="busy() || pdfReadyCount() === 0">Replace {{ pdfReadyCount() }} PDFs</button>
               }
@@ -200,7 +202,7 @@
             <div class="act">
               <div class="act-text">
                 <strong>Replace by saving</strong>
-                <span>Replace images whose saving is inside this range, with SSIM {{ minSsim }} or higher.</span>
+                <span>Replace images whose saving is inside this range, and SSIM at least the number you type (0.99 = looks the same). Use 0 to 100 to ignore the saving.</span>
               </div>
               <div class="act-ctl">
                 <label>From
@@ -209,10 +211,13 @@
                 <label>to
                   <input type="number" min="0" max="100" step="1" [value]="toPct()" (input)="setTo($event)" aria-label="Highest saving in percent"><i>%</i>
                 </label>
-                <button class="btn save" (click)="askRange()" [disabled]="busy() || !rangeValid() || rangeCount() === 0">Replace {{ rangeCount() }} images</button>
+                <label>SSIM at least
+                  <input type="number" min="0" max="1" step="0.01" [value]="ssimMin()" (input)="setSsim($event)" aria-label="Lowest SSIM, from 0 to 1">
+                </label>
+                <button class="btn save" (click)="askRange()" [disabled]="busy() || !rangeValid() || rangeCount() === 0">Replace {{ rangeCount() }} images (frees {{ formatSize(rangeBytes()) }})</button>
               </div>
               @if (!rangeValid()) {
-                <span class="err">Type numbers from 0 to 100. The first cannot be bigger than the second.</span>
+                <span class="err">Saving: numbers from 0 to 100, the first not bigger than the second. SSIM: a number from 0 to 1.</span>
               }
             </div>
           }
@@ -302,7 +307,7 @@
 @if (confirmOpen()) {
   <div class="scrim" (click)="confirmOpen.set(false)">
     <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="confirm-title" (click)="$event.stopPropagation()">
-      <h2 id="confirm-title">Replace {{ greenWaiting() }} images?</h2>
+      <h2 id="confirm-title">Replace {{ greenWaiting() }} images? (about {{ formatSize(greenBytes()) }})</h2>
       <p>Each original is copied to your vault and checked first. You can restore any of them later.</p>
       <div class="acts">
         <button class="btn" (click)="confirmOpen.set(false)">Cancel</button>
@@ -331,9 +336,9 @@
 @if (rangeRequest(); as r) {
   <div class="scrim" (click)="rangeRequest.set(null)">
     <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="range-title" (click)="$event.stopPropagation()">
-      <h2 id="range-title">Replace {{ r.n }} images?</h2>
+      <h2 id="range-title">Replace {{ r.n }} images? (about {{ formatSize(r.bytes) }})</h2>
       <p>
-        These images save {{ r.from }}% to {{ r.to }}% and have an SSIM of 0.95 or higher.
+        These images save {{ r.from }}% to {{ r.to }}% and have an SSIM of {{ r.ssim }} or higher.
         You have not looked at them one by one. Each original is copied to your vault and checked first,
         and you can restore any of them later.
       </p>
