@@ -316,7 +316,11 @@ app.post("/api/prepare", async (_req, res) => {
         if (doc.noCopyReason && !doc.smaller) { counts.pdfNoCopy++; return false; }
         return true;
       });
-  startJob("Making smaller copies", todoImages.length + todoDocs.length);
+  // The bar shows ALL ticked files (like before): the finished and skipped ones count as done from the start,
+  // so it moves only when real work is done. That also keeps the time estimate honest.
+  const ticked = state.images.filter((img) => isSelected(config, kindOf(img.relativePath))).length + (isSelected(config, "pdf") ? state.documents.length : 0);
+  startJob("Making smaller copies", ticked);
+  job.done = Math.max(0, ticked - (todoImages.length + todoDocs.length));
   try {
     log(`Making smaller copies started (${state.images.length} images and ${state.documents.length} PDFs in list)`);
     // Several files are worked on at the same time (the slow part is compressing and comparing).
